@@ -45,6 +45,8 @@ from litellm.router_utils.reasoning_effort_capability import (
 )
 from litellm.utils import get_optional_params
 
+from agentic.llm.setup import OPENAI_LIKE_PROVIDERS
+
 logger = logging.getLogger(__name__)
 
 
@@ -407,7 +409,9 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
     For Anthropic omitted-display: {"thinking": {"type": "adaptive",
                                     "display": "summarized"},
                                     "output_config": {"effort": effort}}
-    For other non-Responses paths: {"reasoning_effort": effort}
+    For other non-Responses paths: {"reasoning_effort": effort}, plus
+                                  "allowed_openai_params" on a provider from
+                                  litellm's openai_like registry (Berget)
 
     The Responses-path packing is required because litellm 1.83.14 silently
     drops top-level `reasoning_effort` when the call routes through the
@@ -434,7 +438,25 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
             "thinking": {"type": "adaptive", "display": "summarized"},
             "output_config": {"effort": reasoning_effort},
         }
+    if _is_openai_like_provider(model):
+        # litellm has no param list for a provider from its openai_like
+        # registry and drops reasoning_effort unless it is allow-listed.
+        return {
+            "reasoning_effort": reasoning_effort,
+            "allowed_openai_params": ["reasoning_effort"],
+        }
     return {"reasoning_effort": reasoning_effort}
+
+
+def _is_openai_like_provider(model: str) -> bool:
+    """True when ``model`` routes to a provider agentic adds to litellm's
+    openai_like registry (see agentic.llm.setup)."""
+    try:
+        with _quiet_litellm():
+            _, provider, _, _ = litellm.get_llm_provider(model)
+    except Exception:
+        return False
+    return provider in OPENAI_LIKE_PROVIDERS
 
 
 def loop_reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
