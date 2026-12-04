@@ -410,8 +410,10 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
                                     "display": "summarized"},
                                     "output_config": {"effort": effort}}
     For other non-Responses paths: {"reasoning_effort": effort}, plus
-                                  "allowed_openai_params" on a provider from
-                                  litellm's openai_like registry (Berget)
+                                  "allowed_openai_params" for a reasoning
+                                  model on a provider in
+                                  agentic.llm.setup.OPENAI_LIKE_PROVIDERS
+                                  (Berget)
 
     The Responses-path packing is required because litellm 1.83.14 silently
     drops top-level `reasoning_effort` when the call routes through the
@@ -438,9 +440,11 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
             "thinking": {"type": "adaptive", "display": "summarized"},
             "output_config": {"effort": reasoning_effort},
         }
-    if _is_openai_like_provider(model):
-        # litellm has no param list for a provider from its openai_like
-        # registry and drops reasoning_effort unless it is allow-listed.
+    if _is_openai_like_reasoning_model(model):
+        # litellm has no param list for a provider agentic adds to its
+        # openai_like registry and drops reasoning_effort unless it is
+        # allow-listed. Only for a model litellm knows reasons: on any other
+        # model of the provider, drop_params still drops the effort.
         return {
             "reasoning_effort": reasoning_effort,
             "allowed_openai_params": ["reasoning_effort"],
@@ -448,15 +452,19 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
     return {"reasoning_effort": reasoning_effort}
 
 
-def _is_openai_like_provider(model: str) -> bool:
-    """True when ``model`` routes to a provider agentic adds to litellm's
-    openai_like registry (see agentic.llm.setup)."""
+def _is_openai_like_reasoning_model(model: str) -> bool:
+    """True when ``model`` routes to a provider in OPENAI_LIKE_PROVIDERS (the
+    ones agentic adds to litellm's openai_like registry, see
+    agentic.llm.setup) and litellm's model map says it supports reasoning.
+    False for an unknown model or when either lookup fails."""
     try:
         with _quiet_litellm():
             _, provider, _, _ = litellm.get_llm_provider(model)
+            if provider not in OPENAI_LIKE_PROVIDERS:
+                return False
+            return litellm.supports_reasoning(model=model) is True
     except Exception:
         return False
-    return provider in OPENAI_LIKE_PROVIDERS
 
 
 def loop_reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:

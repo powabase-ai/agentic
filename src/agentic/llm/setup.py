@@ -12,6 +12,7 @@ prefix is the verified mechanism). Per-call routing via the responses/ model
 prefix and extra_body is used instead — see agentic/llm/routing.py (Task 4).
 """
 
+import copy
 import json
 import logging
 from pathlib import Path
@@ -91,14 +92,18 @@ if _missing:
 # (JSONProviderRegistry._providers), so the registration is guarded: an
 # existing `berget` entry (a litellm release that ships the provider itself)
 # is never replaced, and a litellm that moved or renamed the registry logs a
-# warning instead of breaking `import agentic` -- only berget/ ids stop
-# resolving. tests/llm/test_berget.py pins the behaviour, so a litellm
-# upgrade that breaks it fails CI rather than production.
+# warning instead of breaking `import agentic`. In that case the Berget model
+# entries are not registered either, so get_model_info and capability checks
+# don't advertise ids that cannot be called, and BERGET_PROVIDER_REGISTERED is
+# False for callers that want to gate on it. tests/llm/test_berget.py pins the
+# behaviour, so a litellm upgrade that breaks it fails CI rather than
+# production.
 #
 # A JSON provider has no entry in litellm's LlmProviders enum, so litellm
 # checks its request params against the generic OpenAI list, which lacks
 # reasoning_effort, and silently drops it. agentic.llm.routing therefore
-# allow-lists reasoning_effort for the providers in OPENAI_LIKE_PROVIDERS.
+# allow-lists reasoning_effort for reasoning models of the providers in
+# OPENAI_LIKE_PROVIDERS.
 BERGET_PROVIDER = "berget"
 BERGET_API_BASE_DEFAULT = "https://api.berget.ai/v1"
 
@@ -114,28 +119,45 @@ def _usd_per_token(eur_per_million_tokens: float) -> float:
     return round(eur_per_million_tokens * _EUR_TO_USD / 1_000_000, 15)
 
 
+# The reasoning_effort values Berget accepts on both models (verified live
+# 2026-12-04): any other value is rejected with HTTP 400. Declared in full so
+# routing sends every level as requested instead of rounding medium, xhigh or
+# max onto a narrower ladder. A tuple, so no caller can mutate the levels
+# litellm reads.
+BERGET_REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
 _BERGET_CHAT_MODEL = {
     "litellm_provider": BERGET_PROVIDER,
     "mode": "chat",
-    "max_input_tokens": 320_000,
     "max_output_tokens": 64_000,
     "max_tokens": 64_000,
     "supports_function_calling": True,
     "supports_tool_choice": True,
     "supports_vision": True,
     "supports_reasoning": True,
-    # The OpenAI effort vocabulary an OpenAI-compatible server takes; routing
-    # maps any other requested level onto the nearest of these.
-    "reasoning_effort_levels": ["low", "medium", "high"],
+    "reasoning_effort_levels": BERGET_REASONING_EFFORT_LEVELS,
 }
 
 # Berget's model ids keep Berget's own casing. Prices: Berget's list prices in
 # EUR per 1M tokens (input / cached input / output), converted above. A model
 # without a cached-input price bills cached tokens at the full input rate.
+# Context windows are the ones Berget's context_length_exceeded error states:
+# 1048576 for GLM-5.3 Flash (a 583k-token prompt succeeded), 327680 for Kimi
+# K3.1 Pro, registered as 320000 for a margin. Max output is not published;
+# 64000 is the conservative value.
 BERGET_MODELS: dict[str, dict] = {
     # GLM-5.3 Flash: fast tier. EUR 0.25 in / 0.50 out.
     "berget/zai-org/GLM-5.3-Flash": {
         **_BERGET_CHAT_MODEL,
+        "max_input_tokens": 1_048_576,
         "input_cost_per_token": _usd_per_token(0.25),
         "cache_read_input_token_cost": _usd_per_token(0.25),
         "output_cost_per_token": _usd_per_token(0.50),
@@ -143,6 +165,7 @@ BERGET_MODELS: dict[str, dict] = {
     # Kimi K3.1 Pro: flagship tier. EUR 3.00 in / 0.90 cached in / 10.00 out.
     "berget/moonshotai/Kimi-K3.1-Pro": {
         **_BERGET_CHAT_MODEL,
+        "max_input_tokens": 320_000,
         "input_cost_per_token": _usd_per_token(3.00),
         "cache_read_input_token_cost": _usd_per_token(0.90),
         "output_cost_per_token": _usd_per_token(10.00),
@@ -184,12 +207,17 @@ def _register_berget_provider() -> bool:
     return True
 
 
+# False when litellm's openai_like registry could not take the provider;
+# berget/ ids are then neither callable nor described in litellm's model map.
 BERGET_PROVIDER_REGISTERED: bool = _register_berget_provider()
 
-_missing_berget = {
-    model: entry
-    for model, entry in BERGET_MODELS.items()
-    if model not in litellm.model_cost
-}
-if _missing_berget:
-    litellm.register_model(_missing_berget)
+if BERGET_PROVIDER_REGISTERED:
+    # Deep-copied so litellm's model map never shares an object with
+    # BERGET_MODELS or with another entry.
+    _missing_berget = {
+        model: copy.deepcopy(entry)
+        for model, entry in BERGET_MODELS.items()
+        if model not in litellm.model_cost
+    }
+    if _missing_berget:
+        litellm.register_model(_missing_berget)

@@ -20,6 +20,8 @@ import litellm
 import pytest
 
 from agentic import Agent
+from agentic.agent.output import AgentOutput
+from agentic.execution.status import ExecutionStatus
 from agentic.agent.agent import _reasoning_source
 from agentic.agent.cache import uses_explicit_cache_breakpoints
 from agentic.agent.tools import BuiltinTool
@@ -33,10 +35,18 @@ from agentic.llm.setup import (
     BERGET_API_BASE_DEFAULT,
     BERGET_MODEL_IDS,
     BERGET_PROVIDER,
+    BERGET_REASONING_EFFORT_LEVELS,
 )
 
 GLM = "berget/zai-org/GLM-5.3-Flash"
 KIMI = "berget/moonshotai/Kimi-K3.1-Pro"
+
+# The context windows Berget's context_length_exceeded error states: GLM's in
+# full, Kimi's (327680) less a margin.
+_CONTEXT = {GLM: 1_048_576, KIMI: 320_000}
+
+# The reasoning_effort values Berget accepts on both models (verified live).
+_BERGET_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 # USD per token: Berget's EUR list price per 1M tokens x 1.17 / 1M.
 _PRICES = {
@@ -53,7 +63,9 @@ def _berget_env(monkeypatch):
 
 @pytest.fixture
 def restore_berget_registrations():
-    """Snapshot the berget provider entry and model entries; restore them."""
+    """Snapshot the berget provider entry and model entries; restore them,
+    then reload agentic.llm.setup so its module state (e.g.
+    BERGET_PROVIDER_REGISTERED) matches the restored registry again."""
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
     provider = JSONProviderRegistry._providers.get(BERGET_PROVIDER)
@@ -70,6 +82,7 @@ def restore_berget_registrations():
             litellm.model_cost[model] = entry
     if hasattr(litellm.get_model_info, "cache_clear"):
         litellm.get_model_info.cache_clear()
+    importlib.reload(setup)
 
 
 # ===== Registration =====
@@ -79,6 +92,7 @@ def test_exports():
     assert BERGET_PROVIDER == "berget"
     assert BERGET_API_BASE_DEFAULT == "https://api.berget.ai/v1"
     assert BERGET_MODEL_IDS == (GLM, KIMI)
+    assert BERGET_REASONING_EFFORT_LEVELS == _BERGET_EFFORTS
     assert setup.BERGET_PROVIDER_REGISTERED is True
 
 
@@ -102,7 +116,7 @@ def test_model_info_and_capabilities(model):
     info = litellm.get_model_info(model)
 
     assert info["litellm_provider"] == "berget"
-    assert info["max_input_tokens"] == 320_000
+    assert info["max_input_tokens"] == _CONTEXT[model]
     assert info["max_output_tokens"] == 64_000
     assert info["input_cost_per_token"] == pytest.approx(_PRICES[model]["in"])
     assert info["cache_read_input_token_cost"] == pytest.approx(
@@ -132,11 +146,11 @@ def test_completion_cost(model):
 
 
 @pytest.mark.parametrize("model", [GLM, KIMI])
-def test_context_window_resolves_to_320k(model):
+def test_context_window_resolves(model):
     from agentic.agent import model_registry
 
     with patch.object(model_registry, "_openrouter_registry", return_value={}):
-        assert model_registry.resolve_context_window(model) == 320_000
+        assert model_registry.resolve_context_window(model) == _CONTEXT[model]
 
 
 def test_registration_never_overrides_an_existing_provider_entry(
@@ -179,6 +193,44 @@ def test_registration_is_idempotent(restore_berget_registrations):
     assert {m: litellm.model_cost[m] for m in BERGET_MODEL_IDS} == entries
 
 
+def test_model_entries_share_no_mutable_state_with_litellm():
+    """Mutating what agentic exports can't change litellm's live entries,
+    and one model's entry can't change the other's."""
+    glm, kimi = litellm.model_cost[GLM], litellm.model_cost[KIMI]
+
+    assert glm is not setup.BERGET_MODELS[GLM]
+    assert kimi is not setup.BERGET_MODELS[KIMI]
+    assert glm is not kimi
+    for entry in (glm, kimi, *setup.BERGET_MODELS.values()):
+        assert isinstance(entry["reasoning_effort_levels"], tuple)
+
+    setup.BERGET_MODELS[GLM]["max_input_tokens"] = 1
+    try:
+        assert litellm.model_cost[GLM]["max_input_tokens"] == _CONTEXT[GLM]
+    finally:
+        setup.BERGET_MODELS[GLM]["max_input_tokens"] = _CONTEXT[GLM]
+
+
+def test_a_failed_provider_registration_registers_no_models(
+    monkeypatch, restore_berget_registrations
+):
+    """Without the provider, berget/ ids can't be called, so litellm's model
+    map must not describe them either (validators would accept them)."""
+    for model in BERGET_MODEL_IDS:
+        litellm.model_cost.pop(model, None)
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    JSONProviderRegistry._providers.pop(BERGET_PROVIDER, None)
+    monkeypatch.setitem(sys.modules, "litellm.llms.openai_like.json_loader", None)
+
+    importlib.reload(setup)
+
+    assert setup.BERGET_PROVIDER_REGISTERED is False
+    for model in BERGET_MODEL_IDS:
+        assert model not in litellm.model_cost
+    monkeypatch.undo()  # let the fixture's reload register berget again
+
+
 def test_a_missing_registry_warns_instead_of_failing(monkeypatch, caplog):
     """A litellm that moved the openai_like registry must not break
     `import agentic`; only berget/ ids stop resolving."""
@@ -201,7 +253,8 @@ def test_fresh_import_registers_berget_on_the_bundled_map():
         f"m = {KIMI!r}; "
         "assert litellm.get_llm_provider(m)[1] == 'berget'; "
         "assert litellm.supports_reasoning(model=m) is True; "
-        "assert litellm.get_model_info(m)['max_input_tokens'] == 320000"
+        "assert litellm.get_model_info(m)['max_input_tokens'] == 320000; "
+        f"assert litellm.get_model_info({GLM!r})['max_input_tokens'] == 1048576"
     )
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True
@@ -226,14 +279,39 @@ def test_reasoning_source_is_berget():
 
 
 @pytest.mark.parametrize("model", [GLM, KIMI])
-def test_reasoning_effort_is_allow_listed(model):
-    """litellm drops reasoning_effort for a provider it has no param list
-    for, so it is sent with an allow-list."""
-    assert supported_reasoning_efforts(model) == frozenset({"low", "medium", "high"})
-    assert reasoning_call_kwargs("max", model) == {
-        "reasoning_effort": "high",
+def test_reasoning_effort_ladder_is_what_berget_accepts(model):
+    assert supported_reasoning_efforts(model) == frozenset(_BERGET_EFFORTS)
+
+
+@pytest.mark.parametrize("model", [GLM, KIMI])
+@pytest.mark.parametrize("effort", _BERGET_EFFORTS)
+def test_reasoning_effort_is_sent_as_requested_and_allow_listed(model, effort):
+    """Every level Berget accepts goes out unchanged (no medium->high, no
+    max/xhigh->high); litellm drops reasoning_effort for a provider it has no
+    param list for, so it is sent with an allow-list."""
+    assert reasoning_call_kwargs(effort, model) == {
+        "reasoning_effort": effort,
         "allowed_openai_params": ["reasoning_effort"],
     }
+
+
+def test_an_unregistered_berget_model_gets_no_forced_effort():
+    """A berget/ id litellm's map doesn't describe may not reason: no
+    allow-list, so drop_params drops the effort instead of sending it."""
+    model = "berget/foo/bar"
+    kwargs = reasoning_call_kwargs("high", model)
+
+    assert "allowed_openai_params" not in kwargs
+    sent, (p1, p2) = _intercept(model)
+    with p1, p2:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            drop_params=True,
+            **kwargs,
+        )
+
+    assert "reasoning_effort" not in json.loads(sent[0].content)
 
 
 def test_other_providers_get_no_allow_list():
@@ -375,15 +453,74 @@ def test_agent_run(model):
     _assert_agent_request(sent[0], model, tools=["echo"])
 
 
-def test_agent_stream():
-    sent, (p1, p2) = _intercept(KIMI)
-    with p1, p2:
-        try:
-            for _ in _agent(KIMI).stream("hi"):
-                pass
-        except Exception:
-            pass  # the canned reply isn't an SSE stream; only the request matters
+def _sse_body(model: str) -> bytes:
+    """A Berget-shaped chat.completion.chunk stream: reasoning_content
+    deltas, then content deltas, then a usage chunk, then [DONE]."""
+    bare = model.removeprefix("berget/")
 
+    def chunk(delta: dict, finish_reason: str | None = None, **extra) -> dict:
+        return {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": bare,
+            "choices": [
+                {"index": 0, "delta": delta, "finish_reason": finish_reason}
+            ],
+            **extra,
+        }
+
+    events = [
+        chunk({"role": "assistant", "reasoning_content": "think"}),
+        chunk({"reasoning_content": "ing"}),
+        chunk({"content": "hel"}),
+        chunk({"content": "lo"}),
+        chunk({}, "stop"),
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": bare,
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        },
+    ]
+    lines = [f"data: {json.dumps(event)}\n\n" for event in events]
+    return ("".join(lines) + "data: [DONE]\n\n").encode()
+
+
+def test_agent_stream():
+    sent: list[httpx.Request] = []
+
+    def send(self, request, *args, **kwargs):
+        sent.append(request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_body(KIMI),
+            request=request,
+        )
+
+    reasoning: list[str] = []
+    chunks: list[str] = []
+    with patch.object(httpx.Client, "send", send):
+        stream = _agent(KIMI).stream("hi", on_reasoning_delta=reasoning.append)
+        while True:
+            try:
+                chunks.append(next(stream))
+            except StopIteration as stop:
+                output = stop.value
+                break
+
+    assert isinstance(output, AgentOutput)
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert chunks == ["hel", "lo"]
+    assert output.content == "hello"
+    assert "".join(reasoning) == "thinking"
+    assert output.usage["prompt_tokens"] == 10
+    assert output.usage["completion_tokens"] == 5
+    body = json.loads(sent[0].content)
+    assert body["stream"] is True
     _assert_agent_request(sent[0], KIMI)
 
 
