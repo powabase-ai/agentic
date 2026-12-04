@@ -112,13 +112,19 @@ agent = Agent(model="azure/my-deployment")
 
 # Local models (Ollama)
 agent = Agent(model="ollama/llama2")
+
+# Berget AI (EU-hosted open-weight models; agentic registers the provider)
+agent = Agent(model="berget/moonshotai/Kimi-K3.1-Pro")
 ```
 
 Set up API keys via environment variables:
 ```bash
 export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
+export BERGET_API_KEY="..."  # optional BERGET_API_BASE overrides https://api.berget.ai/v1
 ```
+
+agentic adds the `berget` provider to litellm's openai_like provider registry on import. If a litellm upgrade moves that registry, `agentic.llm.setup.BERGET_PROVIDER_REGISTERED` is `False`, a warning is logged, and the `berget/` models are left out of litellm's model map.
 
 Streaming agent model calls time out after `AGENT_LLM_TIMEOUT_SECONDS` (default `300`) without a response. On a stream this bounds the wait for each chunk, not the length of the answer, and it applies per attempt, so litellm's retries still run. `0` or less uses litellm's own default (6000s). Non-streaming calls always use litellm's default, since a timeout there would cap the whole generation.
 
