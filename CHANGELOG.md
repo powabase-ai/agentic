@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/powabase-ai/agentic/compare/v0.7.0...v0.8.0) (2026-12-04)
+
+
+### Features
+
+* add Berget AI as an OpenAI-compatible LLM provider ([b5767c3](https://github.com/powabase-ai/agentic/commit/b5767c346e7aeef5cd1a3bca7576405a423fb855))
+
 ## [0.7.0](https://github.com/powabase-ai/agentic/compare/v0.6.2...v0.7.0) (2026-11-27)
 
 
