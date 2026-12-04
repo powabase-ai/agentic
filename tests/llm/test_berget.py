@@ -20,11 +20,11 @@ import litellm
 import pytest
 
 from agentic import Agent
-from agentic.agent.output import AgentOutput
-from agentic.execution.status import ExecutionStatus
 from agentic.agent.agent import _reasoning_source
 from agentic.agent.cache import uses_explicit_cache_breakpoints
+from agentic.agent.output import AgentOutput
 from agentic.agent.tools import BuiltinTool
+from agentic.execution.status import ExecutionStatus
 from agentic.llm import setup
 from agentic.llm.routing import (
     reasoning_call_kwargs,
@@ -464,9 +464,7 @@ def _sse_body(model: str) -> bytes:
             "object": "chat.completion.chunk",
             "created": 1,
             "model": bare,
-            "choices": [
-                {"index": 0, "delta": delta, "finish_reason": finish_reason}
-            ],
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
             **extra,
         }
 
