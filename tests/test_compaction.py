@@ -1267,52 +1267,46 @@ class TestTagWhitespaceTolerance:
         assert _extract_summary(text) == "clean"
 
 
-class TestContentCharLenMeasuresRealPayload:
-    """A `total += 1000` proxy under-measured a 6MB base64 data URL by ~2000x,
-    so `truncate_messages`' postcondition passed on a megabyte history and the
-    whole compaction subsystem was inoperative for image-mode knowledge bases.
-    The host's context handler resolves image storage refs to inline
-    base64 data URLs, so this is production-reachable."""
+class TestImageBlocksCountByImageNotByPayload:
+    """An image costs the provider a bounded number of tokens set by its pixel
+    dimensions, not by the size of its encoding. Measuring an inline base64
+    data URL by its length estimated a 300 KB page image at ~75,000 tokens, so
+    an agent whose knowledge-search tool returns page images was estimated at
+    millions of tokens after a couple of searches and compaction destroyed a
+    context that was really ~100k. The byte size of inline images is a
+    separate limit (the provider's maximum request size), enforced by
+    ``limit_inline_image_bytes`` rather than by inflating the token estimate.
+    """
 
-    def test_base64_image_block_measured_by_its_payload(self):
-        url = "data:image/png;base64," + "A" * 6_000_000
-        content = [{"type": "image_url", "image_url": {"url": url}}]
-        assert compaction._content_char_len(content) >= 6_000_000
+    def test_inline_image_counts_a_fixed_estimate_regardless_of_payload(self):
+        for size in (1_000, 300_000, 6_000_000):
+            msgs = [{"role": "user", "content": [_image_block(size)]}]
+            assert estimate_token_count(msgs) == compaction.IMAGE_TOKEN_ESTIMATE
 
-    def test_image_estimate_is_not_the_old_proxy(self):
-        url = "data:image/png;base64," + "A" * 6_000_000
-        msgs = [
-            {
-                "role": "user",
-                "content": [{"type": "image_url", "image_url": {"url": url}}],
-            }
-        ]
-        assert estimate_token_count(msgs) > 1_000_000
-
-    def test_short_remote_image_url_keeps_a_nonzero_floor(self):
+    def test_short_remote_image_url_counts_the_same(self):
         content = [{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]
-        assert compaction._content_char_len(content) >= 1_000
+        msgs = [{"role": "user", "content": content}]
+        assert estimate_token_count(msgs) == compaction.IMAGE_TOKEN_ESTIMATE
+
+    def test_string_form_image_url_counts_the_same(self):
+        content = [{"type": "image_url", "image_url": "data:image/png;base64,AAAA"}]
+        msgs = [{"role": "user", "content": content}]
+        assert estimate_token_count(msgs) == compaction.IMAGE_TOKEN_ESTIMATE
+
+    def test_image_estimate_is_of_the_order_providers_bill(self):
+        # Anthropic bills width*height/750 and downscales to ~1.15 MP, so an
+        # image costs at most ~1,600 tokens; OpenAI's high-detail tiles land
+        # in the same order. Far from the ~75k a 300 KB data URL measured.
+        assert 500 <= compaction.IMAGE_TOKEN_ESTIMATE <= 3_000
+
+    def test_text_next_to_an_image_is_still_measured(self):
+        content = [{"type": "text", "text": "x" * 4_000}, _image_block(300_000)]
+        msgs = [{"role": "user", "content": content}]
+        assert estimate_token_count(msgs) == 1_000 + compaction.IMAGE_TOKEN_ESTIMATE
 
     def test_unrecognized_block_type_is_not_zero(self):
         content = [{"type": "tool_result", "content": "z" * 4_000_000}]
         assert compaction._content_char_len(content) >= 4_000_000
-
-    def test_truncate_gets_a_huge_image_history_under_target(self):
-        url = "data:image/png;base64," + "A" * 6_000_000
-        messages = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "look at this"},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "and this"},
-                    {"type": "image_url", "image_url": {"url": url}},
-                ],
-            },
-        ]
-        result = truncate_messages(messages, 5_000)
-        assert result is not messages
-        assert estimate_token_count(result) <= 5_000
 
     def test_truncate_gets_a_huge_unknown_block_under_target(self):
         messages = [
@@ -1326,6 +1320,366 @@ class TestContentCharLenMeasuresRealPayload:
         result = truncate_messages(messages, 5_000)
         assert result is not messages
         assert estimate_token_count(result) <= 5_000
+
+
+# --- An agent whose knowledge-search tool returns page images ---------------
+#
+# The production shape: the run's question, then ~20 searches. Each tool result
+# carries text plus a ~300 KB base64 page image; the loop splits that into a
+# `tool` message (text) and a follow-up `user` message holding the image
+# (see `_build_tool_message`).
+
+_QUESTION = (
+    "Which clauses in the supplier agreements limit our liability, "
+    "and up to what amount?"
+)
+
+
+def _image_url(size: int, tag: str = "") -> str:
+    return "data:image/png;base64," + tag + "A" * size
+
+
+def _image_block(size: int, tag: str = "") -> dict:
+    return {"type": "image_url", "image_url": {"url": _image_url(size, tag)}}
+
+
+def _image_run(n_searches: int = 20, image_bytes: int = 300_000) -> list[dict]:
+    from agentic.agent.agent import _build_tool_message
+
+    messages: list[dict] = [
+        {"role": "system", "content": "You answer from the knowledge base."},
+        {"role": "user", "content": _QUESTION},
+    ]
+    for i in range(n_searches):
+        call_id = f"call_{i}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "knowledge_search",
+                            "arguments": json.dumps({"query": f"liability {i}"}),
+                        },
+                    }
+                ],
+            }
+        )
+        tool_msg, image_msg = _build_tool_message(
+            call_id,
+            [
+                {"type": "text", "text": f"[page {i}] " + "clause text " * 120},
+                _image_block(image_bytes, tag=f"IMG{i:02d}"),
+            ],
+        )
+        messages.append(tool_msg)
+        messages.append(image_msg)
+    return messages
+
+
+def _image_tags(messages: list[dict]) -> list[str]:
+    """Tags of the inline images still present, in message order."""
+    tags = []
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "image_url":
+                url = block["image_url"]["url"]
+                tags.append(url.split(",", 1)[1][:5])
+    return tags
+
+
+def _has_question_verbatim(messages: list[dict]) -> bool:
+    return any(
+        m.get("role") == "user" and m.get("content") == _QUESTION for m in messages
+    )
+
+
+_TASK = {"role": "user", "content": _QUESTION}
+
+
+class TestImageHeavyRunEstimate:
+    def test_estimate_is_tens_of_thousands_not_millions(self):
+        messages = _image_run()
+        assert 20_000 < estimate_token_count(messages) < 100_000
+
+    def test_no_compaction_for_a_large_window_model(self):
+        messages = _image_run()
+        # A 200k window, the common size for current Claude models.
+        threshold = compaction.get_context_threshold("anthropic/claude-haiku-4-5")
+        assert (
+            compaction.resolve_context_window("anthropic/claude-haiku-4-5") == 200_000
+        )
+        assert estimate_token_count(messages) < threshold
+
+
+class TestTaskSurvivesTruncation:
+    def test_truncation_keeps_the_question_verbatim(self):
+        messages = _image_run()
+        target = 8_000  # genuinely over budget: the run is ~40k
+        result = truncate_messages(messages, target, task_message=_TASK)
+        assert result is not messages
+        assert estimate_token_count(result) <= target
+        assert _has_question_verbatim(result)
+        # It sits right after the system message, ahead of the retained tail.
+        assert result[0]["role"] == "system"
+        assert result[1] == _TASK
+        # And the newest work is what was retained.
+        assert "IMG19" in _image_tags(result)
+
+    def test_without_a_task_message_the_question_is_not_pinned(self):
+        # The previous behaviour, kept for callers that pass no task: the
+        # oldest messages go first, and the question is the oldest.
+        messages = _image_run()
+        result = truncate_messages(messages, 8_000)
+        assert not _has_question_verbatim(result)
+
+    def test_question_in_the_retained_tail_is_not_clipped(self):
+        long_question = "Please compare these two contracts. " + "detail " * 400
+        task = {"role": "user", "content": long_question}
+        messages = [
+            {"role": "system", "content": "sys"},
+            task,
+            {"role": "assistant", "content": "x" * 40_000},
+        ]
+        result = truncate_messages(messages, 2_000, task_message=task)
+        assert estimate_token_count(result) <= 2_000
+        assert task in result
+
+    def test_task_after_retained_messages_is_fitted_around_in_place(self):
+        # The request is the newest message and an older tool exchange is
+        # retained before it, with an oversized assistant body that the
+        # water-filling must clip. The request stays last and whole.
+        task = {"role": "user", "content": "Now summarize the findings. " * 20}
+        messages = [
+            {"role": "system", "content": "sys"},
+            {
+                "role": "assistant",
+                "content": "x" * 20_000,
+                "tool_calls": [
+                    {
+                        "id": "t1",
+                        "type": "function",
+                        "function": {"name": "s", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "found it"},
+            task,
+        ]
+        result = truncate_messages(messages, 1_000, task_message=task)
+        assert result is not messages
+        assert estimate_token_count(result) <= 1_000
+        assert result[-1] == task
+        assert [m["role"] for m in result] == ["system", "assistant", "tool", "user"]
+        assert len(result[1]["content"]) < 20_000
+
+    def test_task_too_big_to_pin_still_lands_under_target(self):
+        task = {"role": "user", "content": "Q" * 40_000}
+        messages = [{"role": "system", "content": "sys"}, task]
+        result = truncate_messages(messages, 100, task_message=task)
+        assert result is not messages
+        assert estimate_token_count(result) <= 100
+
+    def test_task_with_extra_keys_is_matched_by_role_and_content(self):
+        messages = _image_run()
+        messages[1] = {**messages[1], "_injected": False}
+        result = truncate_messages(messages, 8_000, task_message=_TASK)
+        assert _has_question_verbatim(result)
+
+
+class TestTaskSurvivesCompaction:
+    def test_compacted_history_keeps_the_question_verbatim(self):
+        messages = _image_run()
+        with patch.object(
+            compaction.litellm,
+            "completion",
+            return_value=_mock_response("<summary>searched 20 pages</summary>"),
+        ):
+            result = compact_messages(messages, model="gpt-4o", task_message=_TASK)
+        assert [m["role"] for m in result] == ["system", "user", "user", "user"]
+        assert result[1] == _TASK
+        assert result[2]["content"] == "searched 20 pages"
+        assert result[3]["content"] == compaction.CONTINUATION_NUDGE
+
+    def test_without_a_task_message_the_shape_is_unchanged(self):
+        messages = _image_run()
+        with patch.object(
+            compaction.litellm,
+            "completion",
+            return_value=_mock_response("<summary>s</summary>"),
+        ):
+            result = compact_messages(messages, model="gpt-4o")
+        assert [m["role"] for m in result] == ["system", "user", "user"]
+
+    def test_repeated_compaction_keeps_one_copy_of_the_question(self):
+        messages = _image_run()
+        with patch.object(
+            compaction.litellm,
+            "completion",
+            return_value=_mock_response("<summary>s</summary>"),
+        ):
+            once = compact_messages(messages, model="gpt-4o", task_message=_TASK)
+            twice = compact_messages(
+                once + [{"role": "assistant", "content": "more work"}],
+                model="gpt-4o",
+                task_message=_TASK,
+            )
+        assert sum(m == _TASK for m in twice) == 1
+
+
+class TestInlineImageByteBudget:
+    """The provider refuses a request over its size limit (Anthropic: ~32 MB),
+    whatever its token count. Images are the only thing that gets that large,
+    so the oldest inline images are replaced with a short placeholder until the
+    request is under the byte budget."""
+
+    def test_under_budget_returns_the_same_list(self):
+        messages = _image_run()
+        assert compaction.limit_inline_image_bytes(messages, 10_000_000) is messages
+
+    def test_counts_inline_image_bytes(self):
+        messages = _image_run(n_searches=3, image_bytes=1_000)
+        per_image = len(_image_url(1_000, "IMG00"))
+        assert compaction.inline_image_bytes(messages) == 3 * per_image
+
+    def test_removes_oldest_images_first_and_keeps_newest(self):
+        messages = _image_run()  # 20 images of ~300 KB
+        budget = 1_000_000
+        result = compaction.limit_inline_image_bytes(messages, budget)
+        assert compaction.inline_image_bytes(result) <= budget
+        tags = _image_tags(result)
+        assert tags == ["IMG17", "IMG18", "IMG19"]
+        # The oldest image message now carries the placeholder instead.
+        first_image_msg = result[4]
+        assert first_image_msg["role"] == "user"
+        assert {
+            "type": "text",
+            "text": compaction.IMAGE_REMOVED_PLACEHOLDER,
+        } in first_image_msg["content"]
+
+    def test_text_and_tool_structure_stay_intact(self):
+        messages = _image_run()
+        result = compaction.limit_inline_image_bytes(messages, 1_000_000)
+        assert len(result) == len(messages)
+        for before, after in zip(messages, result, strict=True):
+            assert before["role"] == after["role"]
+            assert before.get("tool_calls") == after.get("tool_calls")
+            assert before.get("tool_call_id") == after.get("tool_call_id")
+            if isinstance(before["content"], list):
+                texts_before = [b for b in before["content"] if b["type"] == "text"]
+                assert all(t in after["content"] for t in texts_before)
+            else:
+                assert before["content"] == after["content"]
+
+    def test_input_is_not_mutated(self):
+        messages = _image_run(n_searches=4)
+        snapshot = json.dumps(messages)
+        compaction.limit_inline_image_bytes(messages, 400_000)
+        assert json.dumps(messages) == snapshot
+
+    def test_tool_message_with_inline_images_keeps_its_text(self):
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "t1",
+                        "type": "function",
+                        "function": {"name": "s", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "t1",
+                "content": [
+                    {"type": "text", "text": "page text"},
+                    _image_block(500_000, "IMG00"),
+                ],
+            },
+            {"role": "user", "content": "and now?"},
+        ]
+        result = compaction.limit_inline_image_bytes(messages, 100_000)
+        tool = result[3]
+        assert tool["content"][0] == {"type": "text", "text": "page text"}
+        assert tool["content"][1]["text"] == compaction.IMAGE_REMOVED_PLACEHOLDER
+
+    def test_never_alters_system_task_or_newest_user_message(self):
+        task = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                _image_block(400_000, "TASK0"),
+            ],
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "sys"},
+                    _image_block(400_000, "SYS00"),
+                ],
+            },
+            task,
+            {"role": "assistant", "content": "let me look"},
+            {"role": "user", "content": [_image_block(400_000, "MID00")]},
+            {"role": "assistant", "content": "and more"},
+            {"role": "user", "content": [_image_block(400_000, "NEW00")]},
+        ]
+        result = compaction.limit_inline_image_bytes(
+            messages, 100_000, task_message=task
+        )
+        assert _image_tags(result) == ["SYS00", "TASK0", "NEW00"]
+        assert result[0] == messages[0]
+        assert result[1] == task
+        assert result[5] == messages[5]
+
+    def test_remote_urls_are_neither_counted_nor_removed(self):
+        remote = {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}
+        messages = [
+            {"role": "user", "content": [remote]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ]
+        assert compaction.inline_image_bytes(messages) == 0
+        assert compaction.limit_inline_image_bytes(messages, 1) is messages
+
+    def test_default_budget_and_env_override(self, monkeypatch):
+        monkeypatch.delenv("AGENT_MAX_INLINE_IMAGE_BYTES", raising=False)
+        assert (
+            compaction.max_inline_image_bytes()
+            == compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES
+        )
+        # Well under the ~32 MB request limit, leaving room for everything else.
+        assert 5_000_000 <= compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES <= 25_000_000
+        monkeypatch.setenv("AGENT_MAX_INLINE_IMAGE_BYTES", "1000000")
+        assert compaction.max_inline_image_bytes() == 1_000_000
+        messages = _image_run()
+        result = compaction.limit_inline_image_bytes(messages)
+        assert _image_tags(result) == ["IMG17", "IMG18", "IMG19"]
+
+    def test_invalid_env_value_falls_back_to_default(self, monkeypatch, caplog):
+        monkeypatch.setenv("AGENT_MAX_INLINE_IMAGE_BYTES", "lots")
+        with caplog.at_level(logging.WARNING):
+            assert (
+                compaction.max_inline_image_bytes()
+                == compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES
+            )
+        assert "AGENT_MAX_INLINE_IMAGE_BYTES" in caplog.text
+
+    def test_zero_or_negative_budget_disables_the_guard(self, monkeypatch):
+        monkeypatch.setenv("AGENT_MAX_INLINE_IMAGE_BYTES", "0")
+        messages = _image_run()
+        assert compaction.limit_inline_image_bytes(messages) is messages
 
 
 class TestCompactionCallResilience:

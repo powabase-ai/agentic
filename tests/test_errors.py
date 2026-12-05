@@ -20,6 +20,16 @@ class TestClassifyError:
         error = Exception("Error code: 413")
         assert classify_error(error) == "prompt_too_long"
 
+    def test_request_too_large_from_provider_error_type(self):
+        # A request over the provider's byte limit is a context problem the
+        # reactive path can shrink, not an unrecoverable error.
+        error = Exception(
+            'AnthropicException - {"type":"error","error":{"type":'
+            '"request_too_large","message":"Request exceeds the maximum '
+            'allowed number of bytes."}}'
+        )
+        assert classify_error(error) == "prompt_too_long"
+
     def test_max_output_tokens(self):
         error = Exception("max_tokens")
         assert classify_error(error) == "max_output_tokens"

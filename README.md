@@ -128,6 +128,8 @@ agentic adds the `berget` provider to litellm's openai_like provider registry on
 
 Streaming agent model calls time out after `AGENT_LLM_TIMEOUT_SECONDS` (default `300`) without a response. On a stream this bounds the wait for each chunk, not the length of the answer, and it applies per attempt, so litellm's retries still run. `0` or less uses litellm's own default (6000s). Non-streaming calls always use litellm's default, since a timeout there would cap the whole generation.
 
+Inline (base64 data URL) images in an agent's request are capped at `AGENT_MAX_INLINE_IMAGE_BYTES` (default `20000000`), so a run whose tools return many images stays under the provider's maximum request size. Over the cap, the oldest images in the request are swapped for a short text note, newest first kept; the system message, the run's question and the newest user message are never changed. `0` or less turns the cap off. For the context-window budget each image counts as a fixed ~1,600 tokens, whatever its encoded size.
+
 ## Core Concepts
 
 ### Agent

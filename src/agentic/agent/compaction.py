@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any
 
@@ -160,27 +161,44 @@ def _extract_summary(text: str | None) -> str:
     return text.strip()
 
 
-# Floor for an image block whose payload is a short remote URL: the URL costs
-# almost no characters, but the image it resolves to still costs the provider
-# real tokens.
-_IMAGE_BLOCK_MIN_CHARS = 1000
+# Token estimate for one image block, whatever its encoding. Providers price an
+# image by its pixel dimensions, not by its byte size: Anthropic charges about
+# width * height / 750 tokens and downscales anything over ~1.15 megapixels, so
+# one image costs at most ~1,600 tokens; OpenAI's high-detail tiling lands in
+# the same order for a page-sized image. Using the ceiling over-counts small
+# images, which is the safe direction for a compaction threshold.
+#
+# Measuring an inline base64 data URL by its length instead estimated a 300 KB
+# page image at ~75,000 tokens: an agent whose knowledge-search tool returns
+# page images was estimated at millions of tokens after two searches while the
+# provider billed ~100k, and compaction then destroyed a context that fit. The
+# byte size of inline images matters for a different limit, the provider's
+# maximum request size; ``limit_inline_image_bytes`` enforces that one.
+IMAGE_TOKEN_ESTIMATE = 1600
+
+
+def _is_image_block(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("type") == "image_url"
+
+
+def _image_url_of(item: dict[str, Any]) -> str:
+    url = item.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url", "")
+    return str(url or "")
 
 
 def _block_char_len(item: Any) -> int:
-    """Measured size of one multimodal content block.
+    """Measured size of one multimodal content block, in characters.
 
-    Every branch measures the block's *actual* payload. A flat proxy weight
-    (the previous ``+= 1000`` for images) under-measured an inline base64 data
-    URL by ~2000x — a 6MB image estimated at 752 tokens against a real
-    ~1,500,000 — so ``truncate_messages``' "did we get under target"
-    postcondition passed on a megabyte history and the whole compaction
-    subsystem was inoperative for image-mode knowledge bases. This is
-    production-reachable: the host's context handler resolves image storage
-    refs to inline base64 data URLs, which reach us as message content arrays.
+    Text is measured by its length. An image counts as
+    ``IMAGE_TOKEN_ESTIMATE`` tokens (expressed in characters, so it composes
+    with the ``chars // CHARS_PER_TOKEN`` estimate) whether it is a short
+    remote URL or a megabyte data URL: see ``IMAGE_TOKEN_ESTIMATE``.
 
-    Unrecognized block types are measured rather than counted as 0 for the same
-    reason: a provider-specific block (``tool_result``, ``document``, ...)
-    carrying megabytes of content must not be invisible to the budget.
+    Unrecognized block types are measured rather than counted as 0: a
+    provider-specific block (``tool_result``, ``document``, ...) carrying
+    megabytes of content must not be invisible to the budget.
     """
     if not isinstance(item, dict):
         return len(str(item))
@@ -188,10 +206,7 @@ def _block_char_len(item: Any) -> int:
     if kind == "text":
         return len(item.get("text", ""))
     if kind == "image_url":
-        url = item.get("image_url")
-        if isinstance(url, dict):
-            url = url.get("url", "")
-        return max(len(str(url or "")), _IMAGE_BLOCK_MIN_CHARS)
+        return IMAGE_TOKEN_ESTIMATE * CHARS_PER_TOKEN
     return len(str(item))
 
 
@@ -242,6 +257,148 @@ def estimate_token_count(messages: list[dict[str, Any]]) -> int:
     """Rough estimate of token count for a message list."""
     total_chars = sum(_message_char_len(m) for m in messages)
     return total_chars // CHARS_PER_TOKEN
+
+
+def _task_index(
+    messages: list[dict[str, Any]], task_message: dict[str, Any] | None
+) -> int | None:
+    """Index of the run's request in ``messages``, or None.
+
+    The request is the user message that started the current run (see
+    ``Agent.run``). It is matched on role and content rather than identity:
+    ``normalize_messages`` rebuilds every dict, and bookkeeping keys differ
+    between the stored and the normalized copy. The last match wins, so a
+    question asked again in a later run maps to that run's copy.
+    """
+    if not task_message:
+        return None
+    content = task_message.get("content")
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") == "user" and m.get("content") == content:
+            return i
+    return None
+
+
+# Byte budget for inline (data URL) images in one request. Providers refuse a
+# request over their size limit whatever its token count (Anthropic: ~32 MB,
+# ``request_too_large``); inline images are what gets a request there, so they
+# get their own budget, set well under that limit to leave room for the rest of
+# the request. Overridable per process with ``AGENT_MAX_INLINE_IMAGE_BYTES``;
+# 0 or less turns the guard off.
+DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
+
+IMAGE_REMOVED_PLACEHOLDER = "[image removed to keep the request within the size limit]"
+
+
+def max_inline_image_bytes() -> int:
+    """The inline image byte budget: ``AGENT_MAX_INLINE_IMAGE_BYTES`` or the
+    default.
+
+    Read per call, not at import, so ``monkeypatch.setenv`` works in tests
+    (same as ``AGENT_LLM_TIMEOUT_SECONDS``). A value that is not an integer is
+    logged and ignored, so a bad setting cannot fail every run.
+    """
+    raw = os.getenv("AGENT_MAX_INLINE_IMAGE_BYTES")
+    if raw is None:
+        return DEFAULT_MAX_INLINE_IMAGE_BYTES
+    try:
+        return int(raw.strip())
+    except ValueError:
+        logger.warning(
+            "Invalid AGENT_MAX_INLINE_IMAGE_BYTES=%r (not an integer); using %d",
+            raw,
+            DEFAULT_MAX_INLINE_IMAGE_BYTES,
+        )
+        return DEFAULT_MAX_INLINE_IMAGE_BYTES
+
+
+def _inline_image_len(item: Any) -> int:
+    """Bytes an image block adds to the request: the data URL's length for an
+    inline image, 0 for a remote URL (the provider fetches it) or a non-image."""
+    if not _is_image_block(item):
+        return 0
+    url = _image_url_of(item)
+    return len(url) if url.startswith("data:") else 0
+
+
+def _message_inline_image_bytes(msg: dict[str, Any]) -> int:
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return 0
+    return sum(_inline_image_len(item) for item in content)
+
+
+def inline_image_bytes(messages: list[dict[str, Any]]) -> int:
+    """Total size of the inline (data URL) images in ``messages``, in bytes."""
+    return sum(_message_inline_image_bytes(m) for m in messages)
+
+
+def limit_inline_image_bytes(
+    messages: list[dict[str, Any]],
+    max_bytes: int | None = None,
+    task_message: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Replace the oldest inline images with a placeholder until the request's
+    inline image data fits ``max_bytes``.
+
+    ``max_bytes`` defaults to ``max_inline_image_bytes()``; 0 or less disables
+    the guard. Each removed image becomes a short text block
+    (``IMAGE_REMOVED_PLACEHOLDER``) in place, so text parts, citations, tool
+    calls and tool results all stay where they were and every tool call stays
+    answered. Remote image URLs cost the request almost nothing and are left
+    alone.
+
+    Never touched: system messages, the run's request (``task_message``, see
+    ``_task_index``) and the newest user message, which holds the images the
+    model has just retrieved. If those alone exceed the budget the result is
+    still over it; that is logged, and the request goes out as is.
+
+    The input is not mutated. When nothing has to change, the same list object
+    is returned.
+    """
+    budget = max_inline_image_bytes() if max_bytes is None else max_bytes
+    if budget <= 0:
+        return messages
+    total = inline_image_bytes(messages)
+    if total <= budget:
+        return messages
+
+    protected = {i for i, m in enumerate(messages) if m.get("role") == "system"}
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if user_indices:
+        protected.add(user_indices[-1])
+    task_at = _task_index(messages, task_message)
+    if task_at is not None:
+        protected.add(task_at)
+
+    result = list(messages)
+    changed = False
+    for i, msg in enumerate(messages):
+        if total <= budget:
+            break
+        if i in protected or not _message_inline_image_bytes(msg):
+            continue
+        content: list[Any] = []
+        for item in msg["content"]:
+            size = _inline_image_len(item)
+            if size and total > budget:
+                content.append({"type": "text", "text": IMAGE_REMOVED_PLACEHOLDER})
+                total -= size
+            else:
+                content.append(item)
+        result[i] = {**msg, "content": content}
+        changed = True
+
+    if total > budget:
+        logger.warning(
+            "inline_image_budget_exceeded bytes=%d budget=%d: the remaining "
+            "images are in protected messages (system, the run's request, the "
+            "newest user message)",
+            total,
+            budget,
+        )
+    return result if changed else messages
 
 
 def thinking_budget(model: str, reasoning_kwargs: dict[str, Any] | None) -> int:
@@ -379,12 +536,20 @@ def compact_messages(
     tools: list[dict[str, Any]] | None = None,
     reasoning_kwargs: dict[str, Any] | None = None,
     context_model: str | None = None,
+    task_message: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Summarize the conversation in-context on ``model`` and rebuild a short history.
 
     Appends a single summary instruction to the existing message prefix (so the
     cached history prefix is reused), extracts the ``<summary>`` block, and
-    returns ``[system?, {user: summary}, {user: CONTINUATION_NUDGE}]``.
+    returns ``[system?, task?, {user: summary}, {user: CONTINUATION_NUDGE}]``.
+
+    ``task_message`` is the user message that started the current run. A
+    summary paraphrases it at best, and a model handed only the summary has
+    answered "the question seems truncated" and gone on to something else, so
+    it is carried over verbatim, right after the system message, like the
+    system message itself. Without it the result is ``[system?, summary,
+    nudge]`` as before.
 
     ``model`` must be the same model string the real agent call routes to (see
     ``Agent._compaction_model_for``), ``tools`` the same tool schemas it sends,
@@ -493,6 +658,13 @@ def compact_messages(
     result: list[dict[str, Any]] = []
     if system_msg:
         result.append(system_msg)
+    if task_message is not None:
+        task_at = _task_index(sanitized, task_message)
+        result.append(
+            sanitized[task_at]
+            if task_at is not None
+            else {"role": "user", "content": task_message.get("content")}
+        )
     result.append({"role": "user", "content": summary})
     result.append({"role": "user", "content": CONTINUATION_NUDGE})
     return result
@@ -700,7 +872,9 @@ def _fit_to_budget(
 
 
 def truncate_messages(
-    messages: list[dict[str, Any]], target_tokens: int
+    messages: list[dict[str, Any]],
+    target_tokens: int,
+    task_message: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Drop oldest messages until the history fits under ``target_tokens``.
 
@@ -709,6 +883,15 @@ def truncate_messages(
     system message (if any) plus as many of the most recent messages as fit,
     then truncates the retained contents so the result really lands under
     ``target_tokens``.
+
+    ``task_message`` is the user message that started the current run. It is
+    the oldest message of the run, so a newest-first walk drops it first, and
+    the model is left working without its question. When given and found it
+    is pinned like the system message: kept whole and verbatim, placed right
+    after the system message if the walk would have dropped it, and never
+    clipped by the water-filling. If the system message and the request alone
+    do not fit the target it competes like any other message, so the target is
+    still met.
 
     Two postconditions are checked before returning, because the
     reactive-compaction call site persists this result as the conversation and
@@ -734,7 +917,7 @@ def truncate_messages(
         return []
 
     try:
-        return _truncate_messages_checked(messages, target_tokens)
+        return _truncate_messages_checked(messages, target_tokens, task_message)
     except Exception as e:
         # The docstring promises this cannot raise, and the reactive call site
         # relies on that — but it is not self-evidently true: normalize_messages
@@ -750,11 +933,14 @@ def truncate_messages(
 
 
 def _truncate_messages_checked(
-    messages: list[dict[str, Any]], target_tokens: int
+    messages: list[dict[str, Any]],
+    target_tokens: int,
+    task_message: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Body of ``truncate_messages``; see there for the contract."""
     system_msg = messages[0] if messages[0].get("role") == "system" else None
     rest = messages[1:] if system_msg else list(messages)
+    pin_task = False
 
     if not rest:
         # System-only input. This still goes through the postconditions below
@@ -767,11 +953,25 @@ def _truncate_messages_checked(
             estimate_token_count([system_msg]) if system_msg else 0
         )
 
+        # The run's request is reserved whole up front, like the system
+        # message, when it fits; the walk below then counts it as free.
+        task_at = _task_index(rest, task_message)
+        if task_at is not None:
+            task_cost = estimate_token_count([rest[task_at]])
+            if task_cost <= budget:
+                pin_task = True
+                budget -= task_cost
+            else:
+                task_at = None
+
+        def cost_of(i: int) -> int:
+            return 0 if i == task_at else estimate_token_count([rest[i]])
+
         # Newest-first walk; always retain at least the newest message.
         start = len(rest) - 1
-        used = estimate_token_count([rest[start]])
+        used = cost_of(start)
         for i in range(len(rest) - 2, -1, -1):
-            cost = estimate_token_count([rest[i]])
+            cost = cost_of(i)
             if used + cost > budget:
                 break
             start = i
@@ -798,6 +998,8 @@ def _truncate_messages_checked(
         kept = rest[start:]
         while kept and kept[0].get("role") == "tool":
             kept = kept[1:]  # no affordable originating assistant — drop orphan
+        if task_at is not None and task_at < start:
+            kept = [rest[task_at], *kept]
 
         result = normalize_messages(([system_msg] if system_msg else []) + kept)
 
@@ -809,16 +1011,29 @@ def _truncate_messages_checked(
                 {"role": "user", "content": newest.get("content") or ""}
             ]
 
-    # Fit only the non-system tail. The system message is reserved whole in the
-    # budget walk above, and it carries the agent's operating and safety rules;
-    # water-filling caps uniformly, so including it here truncated a long
-    # system prompt mid-sentence and the reactive path then persisted that as
-    # the conversation's rules.
+    # Fit only the unpinned messages. The system message is reserved whole in
+    # the budget walk above, and it carries the agent's operating and safety
+    # rules; water-filling caps uniformly, so including it here truncated a
+    # long system prompt mid-sentence and the reactive path then persisted
+    # that as the conversation's rules. The run's request is reserved the same
+    # way when it was pinned.
+    pinned = set()
     if result and result[0].get("role") == "system":
-        head, tail = result[:1], result[1:]
+        pinned.add(0)
+    if pin_task:
+        task_in_result = _task_index(result, task_message)
+        if task_in_result is not None:
+            pinned.add(task_in_result)
+    pinned_tokens = estimate_token_count([result[i] for i in sorted(pinned)])
+    if pinned == set(range(len(pinned))):
+        # The pinned messages lead the list: fit the tail after them.
+        head, tail = result[: len(pinned)], result[len(pinned) :]
+        result = head + _fit_to_budget(tail, target_tokens - pinned_tokens)
     else:
-        head, tail = [], result
-    result = head + _fit_to_budget(tail, target_tokens - estimate_token_count(head))
+        # The request sits inside the retained tail: fit around it in place.
+        others = [m for i, m in enumerate(result) if i not in pinned]
+        fitted = iter(_fit_to_budget(others, target_tokens - pinned_tokens))
+        result = [m if i in pinned else next(fitted) for i, m in enumerate(result)]
 
     input_has_content = any(m.get("role") != "system" for m in messages)
     if input_has_content and not [m for m in result if m.get("role") != "system"]:

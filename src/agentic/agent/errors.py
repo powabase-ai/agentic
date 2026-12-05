@@ -8,6 +8,9 @@ _PROMPT_TOO_LONG_PATTERNS = [
     "maximum context length",
     "413",
     "request too large",
+    # Anthropic's error type for a request over its byte limit (~32 MB). It
+    # arrives without "413" in the text, and the reactive path can shrink it.
+    "request_too_large",
     "too many tokens",
 ]
 _MAX_OUTPUT_PATTERNS = ["max_tokens", "maximum output", "output token limit"]

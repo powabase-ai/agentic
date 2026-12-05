@@ -22,6 +22,8 @@ from agentic.agent.compaction import (
     compaction_output_reserve,
     estimate_token_count,
     get_context_threshold,
+    inline_image_bytes,
+    limit_inline_image_bytes,
     prune_messages,
     thinking_budget,
     truncate_messages,
@@ -138,6 +140,45 @@ def _emit_hook_executions(context, result) -> None:
         )
 
 
+# Lead text of the user message that carries a tool result's images (see
+# `_build_tool_message`). Such a message is the loop's, not the user's request.
+_RETRIEVED_IMAGES_TEXT = "Here are the retrieved images from the knowledge base search:"
+
+
+def _is_retrieved_images_message(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return (
+        isinstance(content, list)
+        and bool(content)
+        and isinstance(content[0], dict)
+        and content[0].get("text") == _RETRIEVED_IMAGES_TEXT
+    )
+
+
+def _run_request(input: str | list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The user message that started this run: the request every compaction
+    and truncation must carry through verbatim.
+
+    For a string input it is the message ``_build_messages`` makes of it. For
+    a list input (a caller chaining one run's messages into the next) it is
+    the last user message of that list that the loop did not write itself —
+    not a message carrying a tool result's images and not an injected
+    continuation nudge. Session history is never the run's request.
+    """
+    if isinstance(input, str):
+        return {"role": "user", "content": input}
+    if isinstance(input, list):
+        for message in reversed(input):
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "user"
+                and not message.get("_injected")
+                and not _is_retrieved_images_message(message)
+            ):
+                return message
+    return None
+
+
 def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
     """Build a tool result message, handling multimodal content.
 
@@ -173,7 +214,7 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
                 "content": [
                     {
                         "type": "text",
-                        "text": "Here are the retrieved images from the knowledge base search:",
+                        "text": _RETRIEVED_IMAGES_TEXT,
                     },
                     *image_blocks,
                 ],
@@ -272,6 +313,22 @@ def _without_blocks_after_edit(
         else m
         for i, m in enumerate(after)
     ]
+
+
+def _within_image_budget(
+    messages: list[dict[str, Any]], task_message: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """``messages`` with the oldest inline images replaced until the request
+    fits the inline image byte budget (see ``limit_inline_image_bytes``).
+
+    Replacing an image rewrites an earlier message, so thinking blocks after
+    it would be rejected on replay; they are dropped the way pruning drops
+    them. The same list object comes back when nothing had to change.
+    """
+    limited = limit_inline_image_bytes(messages, task_message=task_message)
+    if limited is messages:
+        return messages
+    return _without_blocks_after_edit(messages, limited)
 
 
 def _without_thinking_blocks(messages: Any) -> list[dict[str, Any]]:
@@ -585,6 +642,9 @@ class Agent:
 
             # Build messages list
             messages = self._build_messages(input, session)
+            # Pinned through every compaction and truncation below, so the
+            # model never works on without the question it was asked.
+            task_message = _run_request(input)
 
             # Build tool schemas using cache-aware ordering
             tool_schemas = None
@@ -672,6 +732,24 @@ class Agent:
                     list(state.messages), available_tool_names
                 )
 
+                # Request size: providers refuse a request over their byte
+                # limit whatever its token count, and inline images are what
+                # gets one there. The oldest are replaced with a placeholder,
+                # in this request only — the history keeps them — before the
+                # token check, so a compaction call below is sent the same,
+                # size-limited prefix the real call is.
+                limited = _within_image_budget(normalized, task_message)
+                if limited is not normalized:
+                    context.emit_event(
+                        {
+                            "type": "inline_images_removed",
+                            "step": step,
+                            "bytes_before": inline_image_bytes(normalized),
+                            "bytes_after": inline_image_bytes(limited),
+                        }
+                    )
+                    normalized = limited
+
                 # Proactive context management — prune/compact before LLM call if near threshold
                 token_estimate = estimate_token_count(normalized)
                 threshold = self._threshold_for(state.current_model)
@@ -704,6 +782,7 @@ class Agent:
                                         state.current_model
                                     ),
                                     context_model=state.current_model,
+                                    task_message=task_message,
                                 )
                             except Exception:
                                 logger.warning(
@@ -894,8 +973,11 @@ class Agent:
                         )
                         try:
                             current = list(state.messages)
-                            pruned = _without_blocks_after_edit(
-                                current, prune_messages(current)
+                            pruned = _within_image_budget(
+                                _without_blocks_after_edit(
+                                    current, prune_messages(current)
+                                ),
+                                task_message,
                             )
                             compacted = compact_messages(
                                 pruned,
@@ -906,6 +988,7 @@ class Agent:
                                     state.current_model
                                 ),
                                 context_model=state.current_model,
+                                task_message=task_message,
                             )
                             # Measure work done, not list identity. Identity is
                             # only a *sufficient* no-progress signal (see the
@@ -943,7 +1026,10 @@ class Agent:
                                     self._threshold_for(state.current_model) * 0.5
                                 )
                                 truncated = _without_blocks_after_edit(
-                                    compacted, truncate_messages(compacted, target)
+                                    compacted,
+                                    truncate_messages(
+                                        compacted, target, task_message=task_message
+                                    ),
                                 )
                                 before_tokens = estimate_token_count(compacted)
                                 after_tokens = estimate_token_count(truncated)
@@ -1417,7 +1503,7 @@ class Agent:
                     # without a guard.
                     try:
                         compacted = compact_messages(
-                            working_messages,
+                            _within_image_budget(working_messages, task_message),
                             model=self._compaction_model_for(state.current_model),
                             api_key=self.api_key,
                             tools=step_tools,
@@ -1425,6 +1511,7 @@ class Agent:
                                 state.current_model
                             ),
                             context_model=state.current_model,
+                            task_message=task_message,
                         )
                     except Exception:
                         logger.warning("Phase 5 compaction failed", exc_info=True)
