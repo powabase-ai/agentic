@@ -9,8 +9,11 @@ These tests drive the real loop with the provider call stubbed out.
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
+import struct
+import zlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,6 +31,25 @@ _QUESTION = (
 )
 _SEARCHES = 20
 _IMAGE_BYTES = 300_000
+# An A4 page rendered at 150 dpi.
+_PAGE = (1240, 1754)
+
+
+def _png_header(width: int, height: int) -> bytes:
+    ihdr = struct.pack(">II", width, height) + bytes([8, 6, 0, 0, 0])
+    crc = struct.pack(">I", zlib.crc32(b"IHDR" + ihdr))
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + crc
+
+
+# 33 header bytes encode to 44 base64 characters with no padding, so a tag and
+# filler can follow and the payload is still one base64 string.
+_PAGE_HEADER_B64 = base64.b64encode(_png_header(*_PAGE)).decode()
+
+
+def _page_image_url(i: int) -> str:
+    return (
+        "data:image/png;base64," + _PAGE_HEADER_B64 + f"IMG{i:02d}" + "A" * _IMAGE_BYTES
+    )
 
 
 def _search_tool() -> BuiltinTool:
@@ -35,12 +57,7 @@ def _search_tool() -> BuiltinTool:
         i = int(args["i"])
         return [
             {"type": "text", "text": f"[page {i}] " + "clause text " * 120},
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": "data:image/png;base64," + f"IMG{i:02d}" + "A" * _IMAGE_BYTES
-                },
-            },
+            {"type": "image_url", "image_url": {"url": _page_image_url(i)}},
         ]
 
     return BuiltinTool(
@@ -51,7 +68,17 @@ def _search_tool() -> BuiltinTool:
     )
 
 
-def _tool_call(i: int):
+def _usage(prompt_tokens: int | None):
+    if prompt_tokens is None:
+        return None
+    return SimpleNamespace(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=5,
+        total_tokens=prompt_tokens + 5,
+    )
+
+
+def _tool_call(i: int, prompt_tokens: int | None):
     return SimpleNamespace(
         choices=[
             SimpleNamespace(
@@ -72,11 +99,11 @@ def _tool_call(i: int):
                 finish_reason="tool_calls",
             )
         ],
-        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        usage=_usage(prompt_tokens),
     )
 
 
-def _text(content: str):
+def _text(content: str, prompt_tokens: int | None = 10):
     return SimpleNamespace(
         choices=[
             SimpleNamespace(
@@ -86,7 +113,7 @@ def _text(content: str):
                 finish_reason="stop",
             )
         ],
-        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        usage=_usage(prompt_tokens),
     )
 
 
@@ -104,7 +131,8 @@ def _image_tags(messages) -> list[str]:
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "image_url":
-                    tags.append(block["image_url"]["url"].split(",", 1)[1][:5])
+                    payload = block["image_url"]["url"].split(",", 1)[1]
+                    tags.append(payload[len(_PAGE_HEADER_B64) :][:5])
     return tags
 
 
@@ -114,18 +142,34 @@ def _has_question(messages) -> bool:
     )
 
 
-class _Provider:
-    """Stub for ``litellm.completion``: ``_SEARCHES`` tool calls, then an
-    answer. Records every agent call and every compaction call. With
-    ``fail_at`` set, the agent call with that index raises ``error`` once."""
+def _provider_count(messages) -> int:
+    """What the stub provider reports as prompt tokens: the heuristic, which
+    is the closest stand-in for a real tokenizer the tests have."""
+    return compaction.estimate_token_count(messages)
 
-    def __init__(self, fail_at: int | None = None, error: Exception | None = None):
+
+class _Provider:
+    """Stub for ``litellm.completion``: ``searches`` tool calls, then an
+    answer. Records every agent call and every compaction call. With
+    ``fail_at`` set, the agent call with that index raises ``error`` once.
+    ``report`` gives the prompt tokens reported for a request (None: the
+    provider reports no usage)."""
+
+    def __init__(
+        self,
+        fail_at: int | None = None,
+        error: Exception | None = None,
+        report=_provider_count,
+        searches: int = _SEARCHES,
+    ):
         self.agent_calls: list[list[dict]] = []
         self.compaction_calls: list[list[dict]] = []
         self.raised = False
         self._issued = 0
         self._fail_at = fail_at
         self._error = error
+        self._report = report
+        self._searches = searches
 
     def __call__(self, **kwargs):
         messages = kwargs["messages"]
@@ -136,13 +180,14 @@ class _Provider:
         if not self.raised and len(self.agent_calls) - 1 == self._fail_at:
             self.raised = True
             raise self._error
-        if self._issued < _SEARCHES:
+        reported = self._report(messages)
+        if self._issued < self._searches:
             self._issued += 1
-            return _tool_call(self._issued - 1)
-        return _text("The liability cap is ...")
+            return _tool_call(self._issued - 1, reported)
+        return _text("The liability cap is ...", reported)
 
 
-def _run(provider: _Provider, **patches):
+def _run(provider: _Provider):
     events: list[dict] = []
     with (
         patch("litellm.completion", side_effect=provider),
@@ -294,3 +339,70 @@ class TestRunRequest:
         from agentic.agent.agent import _run_request
 
         assert _run_request([{"role": "assistant", "content": "x"}]) is None
+
+
+class TestUsageAnchoredDecisions:
+    """Threshold decisions count what was sent as the provider reported it."""
+
+    def test_reported_usage_drives_the_proactive_decision(self):
+        # The provider prices every request at 150k (as it might a history of
+        # large images); the heuristic sees only a few thousand tokens.
+        provider = _Provider(report=lambda messages: 150_000, searches=2)
+        checks = itertools.count()
+
+        def threshold(*args, **kwargs):
+            # Small before each model call, roomy after each tool step, so the
+            # proactive check is the one that decides.
+            return 100_000 if next(checks) % 2 == 0 else 10**9
+
+        with patch("agentic.agent.agent.get_context_threshold", side_effect=threshold):
+            output, events = _run(provider)
+
+        assert output.status.is_success()
+        proactive = [e for e in events if e["type"] == "proactive_compact"]
+        assert proactive, "the reported 150k is over the 100k threshold"
+        first = proactive[0]
+        assert first["step"] == 2  # step 1 had no usage yet
+        assert first["succeeded"]
+        # The decision used reported usage plus the estimate of the one
+        # search appended since, not the heuristic for the whole history.
+        assert 150_005 < first["tokens_before"] < 150_005 + 10_000
+        step2_history = provider.compaction_calls[0][:-1]
+        assert compaction.estimate_token_count(step2_history) < 20_000
+
+    def test_anchor_is_dropped_after_compaction(self):
+        # Reported usage is over the threshold after the first search, so the
+        # check after that tool step compacts. The compacted history has never
+        # been sent: the next decision must not reuse the stale 150k, or it
+        # would compact again at once.
+        provider = _Provider(
+            report=lambda messages: (
+                150_000 if any(m.get("role") == "tool" for m in messages) else 2_000
+            ),
+            searches=2,
+        )
+        with patch("agentic.agent.agent.get_context_threshold", return_value=100_000):
+            output, events = _run(provider)
+
+        assert output.status.is_success()
+        compactions = [e for e in events if e["type"] == "compaction"]
+        assert [e["step"] for e in compactions] == [2]
+        assert not [e for e in events if e["type"] == "proactive_compact"]
+
+    def test_no_usage_reported_falls_back_to_the_heuristic(self):
+        provider = _Provider(report=lambda messages: None)
+        output, events = _run(provider)
+
+        assert output.status.is_success()
+        assert not provider.compaction_calls
+        kinds = {e["type"] for e in events}
+        assert not kinds & {"proactive_compact", "compaction"}
+
+    def test_no_usage_on_a_small_window_still_compacts_on_the_heuristic(self):
+        provider = _Provider(report=lambda messages: None)
+        with patch("agentic.agent.agent.get_context_threshold", return_value=12_000):
+            output, events = _run(provider)
+
+        assert output.status.is_success()
+        assert any(e["type"] == "compaction" for e in events)
+        assert all(_has_question(c) for c in provider.agent_calls)

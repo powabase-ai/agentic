@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
+import math
 import os
 import re
+import struct
+from dataclasses import dataclass
 from typing import Any
 
 import litellm
@@ -161,20 +166,156 @@ def _extract_summary(text: str | None) -> str:
     return text.strip()
 
 
-# Token estimate for one image block, whatever its encoding. Providers price an
-# image by its pixel dimensions, not by its byte size: Anthropic charges about
-# width * height / 750 tokens and downscales anything over ~1.15 megapixels, so
-# one image costs at most ~1,600 tokens; OpenAI's high-detail tiling lands in
-# the same order for a page-sized image. Using the ceiling over-counts small
-# images, which is the safe direction for a compaction threshold.
+# How images are counted. Providers price an image by its pixel dimensions, not
+# by its byte size: Anthropic charges about width * height / 750 tokens and
+# downscales anything larger than the model's maximum first; OpenAI's tiling
+# and Gemini's fixed per-tile charge land in the same order for page-sized
+# images. Measuring an inline base64 data URL by its length instead estimated a
+# 300 KB page image at ~75,000 tokens: an agent whose knowledge-search tool
+# returns page images was estimated at millions of tokens after two searches
+# while the provider billed ~100k, and compaction then destroyed a context
+# that fit. The byte size of inline images matters for a different limit, the
+# provider's maximum request size; ``limit_inline_image_bytes`` enforces that.
 #
-# Measuring an inline base64 data URL by its length instead estimated a 300 KB
-# page image at ~75,000 tokens: an agent whose knowledge-search tool returns
-# page images was estimated at millions of tokens after two searches while the
-# provider billed ~100k, and compaction then destroyed a context that fit. The
-# byte size of inline images matters for a different limit, the provider's
-# maximum request size; ``limit_inline_image_bytes`` enforces that one.
+# This is a provider-agnostic approximation and only has to hold until the
+# image has been sent once: after that the loop counts it as the provider
+# reported it (see ``anchored_token_count``).
+#
+# Pixels per token in the area formula (Anthropic's published figure).
+IMAGE_PIXELS_PER_TOKEN = 750
+# Floor: the least a provider charges for any image (OpenAI's low-detail base
+# charge). Keeps a thumbnail from counting as a handful of tokens.
+IMAGE_TOKEN_FLOOR = 85
+# Ceiling: the most one image costs at default settings on current
+# high-resolution Claude models (2576 px on the long edge, ~3.75 MP); larger
+# images are downscaled to it. Earlier models cap at ~1,600.
+IMAGE_TOKEN_CEILING = 4784
+# When the dimensions cannot be read (remote URL, unknown format, corrupt
+# header): the cap on earlier Claude models, which a page-sized image reaches.
 IMAGE_TOKEN_ESTIMATE = 1600
+
+# A JPEG's frame header can sit behind metadata segments (EXIF, ICC profiles,
+# thumbnails), so it is scanned for, decoding the payload progressively but
+# never more than this many bytes. Anything further in counts as unreadable.
+_JPEG_SCAN_LIMIT = 1 << 20
+_JPEG_SCAN_START = 4096
+# Enough leading bytes for the PNG, GIF and WebP headers.
+_HEADER_BYTES = 32
+# SOF markers carry the frame size; C4 (DHT), C8 (JPG) and CC (DAC) do not.
+_JPEG_SOF_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+
+
+def _decode_prefix(payload: str, n_bytes: int) -> bytes:
+    """The first ``n_bytes`` (or fewer, at the end) of a base64 payload,
+    decoding only the characters that encode them."""
+    chars = -(-n_bytes // 3) * 4
+    chunk = payload[:chars]
+    chunk = chunk[: len(chunk) // 4 * 4]
+    return base64.b64decode(chunk)
+
+
+def _jpeg_frame_size(data: bytes) -> tuple[int, int] | None | bool:
+    """Scan JPEG segments for the frame header. ``(width, height)``, ``None``
+    when the stream has no readable frame header, or ``True`` when ``data``
+    ends before one was reached and more bytes are needed."""
+    i = 2
+    while True:
+        if i + 4 > len(data):
+            return True
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker == 0xFF:  # fill byte
+            i += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # standalone markers
+            i += 2
+            continue
+        if marker in (0xD9, 0xDA):  # end of image / start of scan: no frame
+            return None
+        length = struct.unpack(">H", data[i + 2 : i + 4])[0]
+        if length < 2:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            if i + 9 > len(data):
+                return True
+            height, width = struct.unpack(">HH", data[i + 5 : i + 9])
+            return (width, height) if width and height else None
+        i += 2 + length
+
+
+def _jpeg_dimensions(payload: str) -> tuple[int, int] | None:
+    size = _JPEG_SCAN_START
+    while True:
+        data = _decode_prefix(payload, size)
+        found = _jpeg_frame_size(data)
+        if found is not True:
+            return found
+        if len(data) < size or size >= _JPEG_SCAN_LIMIT:
+            return None  # payload exhausted, or the frame is past the cap
+        size = min(size * 4, _JPEG_SCAN_LIMIT)
+
+
+def _header_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Width and height from a PNG, GIF or WebP header, or None."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        if len(data) >= 24:
+            return struct.unpack(">II", data[16:24])
+        return None
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return struct.unpack("<HH", data[6:10])
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk = data[12:16]
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            width, height = struct.unpack("<HH", data[26:30])
+            return width & 0x3FFF, height & 0x3FFF
+        if chunk == b"VP8L" and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        if chunk == b"VP8X":
+            return (
+                int.from_bytes(data[24:27], "little") + 1,
+                int.from_bytes(data[27:30], "little") + 1,
+            )
+    return None
+
+
+def _image_dimensions(url: str) -> tuple[int, int] | None:
+    """``(width, height)`` of a base64 data-URL image (PNG, JPEG, GIF, WebP),
+    read from its header; None for a remote URL, another format, or a header
+    that is truncated or corrupt.
+
+    Only the leading bytes are decoded: a few dozen for PNG, GIF and WebP; for
+    JPEG, progressively more until the frame header is found, up to
+    ``_JPEG_SCAN_LIMIT``.
+    """
+    if not url.startswith("data:"):
+        return None
+    meta, _, payload = url.partition(",")
+    if ";base64" not in meta or not payload:
+        return None
+    try:
+        head = _decode_prefix(payload, _HEADER_BYTES)
+        if head[:2] == b"\xff\xd8":
+            dims = _jpeg_dimensions(payload)
+        else:
+            dims = _header_dimensions(head)
+    except (binascii.Error, ValueError, struct.error):
+        return None
+    if not dims or dims[0] <= 0 or dims[1] <= 0:
+        return None
+    return dims
+
+
+def _image_tokens(item: dict[str, Any]) -> int:
+    """Token estimate for one image block: from its pixel area when the
+    dimensions can be read, clamped to [IMAGE_TOKEN_FLOOR,
+    IMAGE_TOKEN_CEILING]; IMAGE_TOKEN_ESTIMATE otherwise."""
+    dims = _image_dimensions(_image_url_of(item))
+    if dims is None:
+        return IMAGE_TOKEN_ESTIMATE
+    tokens = math.ceil(dims[0] * dims[1] / IMAGE_PIXELS_PER_TOKEN)
+    return max(IMAGE_TOKEN_FLOOR, min(IMAGE_TOKEN_CEILING, tokens))
 
 
 def _is_image_block(item: Any) -> bool:
@@ -191,10 +332,10 @@ def _image_url_of(item: dict[str, Any]) -> str:
 def _block_char_len(item: Any) -> int:
     """Measured size of one multimodal content block, in characters.
 
-    Text is measured by its length. An image counts as
-    ``IMAGE_TOKEN_ESTIMATE`` tokens (expressed in characters, so it composes
-    with the ``chars // CHARS_PER_TOKEN`` estimate) whether it is a short
-    remote URL or a megabyte data URL: see ``IMAGE_TOKEN_ESTIMATE``.
+    Text is measured by its length. An image counts as the tokens its pixel
+    dimensions cost (``_image_tokens``; expressed in characters, so it
+    composes with the ``chars // CHARS_PER_TOKEN`` estimate), never by the
+    size of its encoding: see ``IMAGE_PIXELS_PER_TOKEN``.
 
     Unrecognized block types are measured rather than counted as 0: a
     provider-specific block (``tool_result``, ``document``, ...) carrying
@@ -206,7 +347,7 @@ def _block_char_len(item: Any) -> int:
     if kind == "text":
         return len(item.get("text", ""))
     if kind == "image_url":
-        return IMAGE_TOKEN_ESTIMATE * CHARS_PER_TOKEN
+        return _image_tokens(item) * CHARS_PER_TOKEN
     return len(str(item))
 
 
@@ -257,6 +398,86 @@ def estimate_token_count(messages: list[dict[str, Any]]) -> int:
     """Rough estimate of token count for a message list."""
     total_chars = sum(_message_char_len(m) for m in messages)
     return total_chars // CHARS_PER_TOKEN
+
+
+def _request_view(message: dict[str, Any]) -> tuple[Any, ...]:
+    """What the provider sees of a message, for comparing requests."""
+    return (
+        message.get("role"),
+        message.get("content"),
+        message.get("tool_calls"),
+        message.get("tool_call_id"),
+        message.get("name"),
+    )
+
+
+@dataclass(frozen=True)
+class UsageAnchor:
+    """A request a model call was sent, and what the provider reported for it.
+
+    ``prompt_tokens`` is what the provider counted for ``messages`` (plus the
+    tool schemas, which the heuristic never sees), and ``completion_tokens``
+    what it counted for the reply now appended to the history. Both are exact
+    for the provider at hand, images included, whatever its pricing.
+    """
+
+    messages: tuple[dict[str, Any], ...]
+    prompt_tokens: int
+    completion_tokens: int
+    model: str
+
+    def unsent(
+        self, messages: list[dict[str, Any]], model: str
+    ) -> list[dict[str, Any]] | None:
+        """The messages appended after the anchored request and its reply, or
+        None when ``messages`` does not extend that request unchanged.
+
+        Anything that rewrote history since — compaction, truncation, pruning,
+        the inline-image byte guard replacing an image that was sent — changes
+        the prefix and so voids the anchor, as does a different ``model``
+        (another tokenizer, another price for images).
+        """
+        n = len(self.messages)
+        if model != self.model or len(messages) <= n:
+            return None
+        if messages[n].get("role") != "assistant":
+            return None
+        for sent, now in zip(self.messages, messages[:n], strict=True):
+            if sent is not now and _request_view(sent) != _request_view(now):
+                return None
+        return list(messages[n + 1 :])
+
+
+def usage_anchor(
+    messages: list[dict[str, Any]], usage: dict[str, Any] | None, model: str
+) -> UsageAnchor | None:
+    """An anchor for the request ``messages`` sent to ``model``, from the
+    usage the provider reported for it; None when it reported none."""
+    prompt = int((usage or {}).get("prompt_tokens") or 0)
+    if prompt <= 0:
+        return None
+    completion = int((usage or {}).get("completion_tokens") or 0)
+    return UsageAnchor(tuple(messages), prompt, max(completion, 0), model)
+
+
+def anchored_token_count(
+    messages: list[dict[str, Any]], anchor: UsageAnchor | None, model: str
+) -> int:
+    """Context size of ``messages``, anchored to the provider's last report.
+
+    When ``messages`` extends the request ``anchor`` describes, everything
+    already sent is counted as the provider priced it (``prompt_tokens`` plus
+    the reply's ``completion_tokens``) and only the messages appended since are
+    estimated with ``estimate_token_count``. Otherwise (no anchor, no usage
+    reported, a different model, rewritten history) it is
+    ``estimate_token_count(messages)``.
+    """
+    unsent = anchor.unsent(messages, model) if anchor is not None else None
+    if unsent is None:
+        return estimate_token_count(messages)
+    return (
+        anchor.prompt_tokens + anchor.completion_tokens + estimate_token_count(unsent)
+    )
 
 
 def _task_index(

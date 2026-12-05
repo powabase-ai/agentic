@@ -18,6 +18,7 @@ import litellm
 
 from agentic.agent.cache import add_cache_breakpoints, sort_tools_for_cache
 from agentic.agent.compaction import (
+    UsageAnchor,
     compact_messages,
     compaction_output_reserve,
     estimate_token_count,
@@ -27,6 +28,7 @@ from agentic.agent.compaction import (
     prune_messages,
     thinking_budget,
     truncate_messages,
+    usage_anchor,
 )
 from agentic.agent.errors import classify_error, classify_finish_reason
 from agentic.agent.loop_state import LoopState
@@ -329,6 +331,22 @@ def _within_image_budget(
     if limited is messages:
         return messages
     return _without_blocks_after_edit(messages, limited)
+
+
+def _context_tokens(
+    messages: list[dict[str, Any]], anchor: UsageAnchor | None, model: str
+) -> int:
+    """The context size a threshold decision uses: anchored to the provider's
+    last reported usage when ``messages`` extends the request it was reported
+    for, the heuristic estimate otherwise (see
+    ``compaction.anchored_token_count``, which this mirrors through this
+    module's ``estimate_token_count``)."""
+    unsent = anchor.unsent(messages, model) if anchor is not None else None
+    if unsent is None:
+        return estimate_token_count(messages)
+    return (
+        anchor.prompt_tokens + anchor.completion_tokens + estimate_token_count(unsent)
+    )
 
 
 def _without_thinking_blocks(messages: Any) -> list[dict[str, Any]]:
@@ -678,6 +696,12 @@ class Agent:
             # One free retry per run when the provider rejects a replayed
             # thinking block's signature (see the LLM-call `except`).
             thinking_backstop_used = False
+            # The last request a call was sent and the usage reported for it.
+            # Threshold decisions count that request as the provider priced it
+            # and estimate only what was appended since; anything that
+            # rewrites history (compaction, truncation, pruning, the image
+            # byte guard) or a model switch voids it — see `UsageAnchor`.
+            anchor: UsageAnchor | None = None
 
             while True:
                 # The "step" as seen by events/output is turn_count + 1
@@ -751,7 +775,9 @@ class Agent:
                     normalized = limited
 
                 # Proactive context management — prune/compact before LLM call if near threshold
-                token_estimate = estimate_token_count(normalized)
+                token_estimate = _context_tokens(
+                    normalized, anchor, state.current_model
+                )
                 threshold = self._threshold_for(state.current_model)
                 if token_estimate > threshold:
                     # Pruning is free, so try it first and use it for the
@@ -763,7 +789,10 @@ class Agent:
                     pruned = _without_blocks_after_edit(
                         normalized, prune_messages(normalized)
                     )
-                    if estimate_token_count(pruned) > threshold:
+                    # Anchored too: pruning that rewrote a sent tool result
+                    # voids the anchor (the heuristic decides), pruning that
+                    # changed nothing leaves the reported usage in force.
+                    if _context_tokens(pruned, anchor, state.current_model) > threshold:
                         if state.compact_failure_count < 3:
                             # Compact the UN-pruned list: compact_messages
                             # replays the conversation's own prefix so the
@@ -798,9 +827,11 @@ class Agent:
                             # that consistently grows the conversation buys an
                             # extra full-context call every step, forever, with
                             # the guard that exists to stop it never engaging.
-                            compact_succeeded = (
-                                estimate_token_count(compacted) < token_estimate
-                            )
+                            # Both sides on the heuristic: the compacted history
+                            # has never been sent, so it has no usage to anchor.
+                            compact_succeeded = estimate_token_count(
+                                compacted
+                            ) < estimate_token_count(normalized)
                             if not compact_succeeded:
                                 state = state.with_compact_failure()
                             else:
@@ -825,7 +856,9 @@ class Agent:
                             "type": "proactive_compact",
                             "step": step,
                             "tokens_before": token_estimate,
-                            "tokens_after": estimate_token_count(normalized),
+                            "tokens_after": _context_tokens(
+                                normalized, anchor, state.current_model
+                            ),
                             "succeeded": compact_succeeded,
                         }
                     )
@@ -906,6 +939,9 @@ class Agent:
                 # Call LLM
                 try:
                     response = litellm.completion(**call_kwargs)
+                    # What this call was sent, unmarked: the usage it reports
+                    # describes exactly this request.
+                    sent_messages = normalized
                 except Exception as llm_error:
                     # Backstop: a thinking block's signature binds the system
                     # prompt, the tools and every message before it. Should a
@@ -1195,6 +1231,7 @@ class Agent:
                 # branches above. Iterate the running-total dict's keys so any new
                 # fields (reasoning_tokens, cached_tokens) are also rolled up.
                 step_usage = usage
+                anchor = usage_anchor(sent_messages, step_usage, state.current_model)
                 if step_usage:
                     for k in total_usage:
                         total_usage[k] += step_usage.get(k, 0)
@@ -1483,8 +1520,17 @@ class Agent:
                     )
 
                 # Compaction check: summarize history if context is growing large
-                over_threshold = estimate_token_count(
-                    working_messages
+                # Measured on the request the next call would send (normalized,
+                # within the image byte budget), so the usage anchor applies.
+                over_threshold = _context_tokens(
+                    _within_image_budget(
+                        normalize_messages(
+                            list(working_messages), available_tool_names
+                        ),
+                        task_message,
+                    ),
+                    anchor,
+                    state.current_model,
                 ) > self._threshold_for(state.current_model)
                 if over_threshold and state.compact_failure_count < 3:
                     context.emit_event(

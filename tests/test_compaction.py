@@ -1,5 +1,9 @@
+import base64
 import json
 import logging
+import math
+import struct
+import zlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1278,26 +1282,35 @@ class TestImageBlocksCountByImageNotByPayload:
     ``limit_inline_image_bytes`` rather than by inflating the token estimate.
     """
 
-    def test_inline_image_counts_a_fixed_estimate_regardless_of_payload(self):
+    def test_image_without_readable_dimensions_counts_the_fallback(self):
+        # The payload decodes to zero bytes: no image header to read. Whatever
+        # its size, it counts IMAGE_TOKEN_ESTIMATE, never its length / 4.
         for size in (1_000, 300_000, 6_000_000):
             msgs = [{"role": "user", "content": [_image_block(size)]}]
             assert estimate_token_count(msgs) == compaction.IMAGE_TOKEN_ESTIMATE
 
-    def test_short_remote_image_url_counts_the_same(self):
+    def test_page_image_counts_by_pixel_area_whatever_its_size(self):
+        for size in (1_000, 300_000, 1_500_000):
+            msgs = [{"role": "user", "content": [_image_block(size, page=True)]}]
+            assert estimate_token_count(msgs) == math.ceil(1240 * 1754 / 750)
+
+    def test_short_remote_image_url_counts_the_fallback(self):
         content = [{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]
         msgs = [{"role": "user", "content": content}]
         assert estimate_token_count(msgs) == compaction.IMAGE_TOKEN_ESTIMATE
 
-    def test_string_form_image_url_counts_the_same(self):
+    def test_string_form_image_url_counts_the_fallback(self):
         content = [{"type": "image_url", "image_url": "data:image/png;base64,AAAA"}]
         msgs = [{"role": "user", "content": content}]
         assert estimate_token_count(msgs) == compaction.IMAGE_TOKEN_ESTIMATE
 
     def test_image_estimate_is_of_the_order_providers_bill(self):
-        # Anthropic bills width*height/750 and downscales to ~1.15 MP, so an
-        # image costs at most ~1,600 tokens; OpenAI's high-detail tiles land
-        # in the same order. Far from the ~75k a 300 KB data URL measured.
+        # Anthropic bills width*height/750 and downscales to its maximum, so an
+        # image costs at most ~1,600 tokens on earlier models and ~4,800 on
+        # high-resolution ones; OpenAI's high-detail tiles land in the same
+        # order. Far from the ~75k a 300 KB data URL measured.
         assert 500 <= compaction.IMAGE_TOKEN_ESTIMATE <= 3_000
+        assert compaction.IMAGE_TOKEN_CEILING <= 5_000
 
     def test_text_next_to_an_image_is_still_measured(self):
         content = [{"type": "text", "text": "x" * 4_000}, _image_block(300_000)]
@@ -1335,12 +1348,24 @@ _QUESTION = (
 )
 
 
-def _image_url(size: int, tag: str = "") -> str:
-    return "data:image/png;base64," + tag + "A" * size
+def _png_header(width: int, height: int) -> bytes:
+    ihdr = struct.pack(">II", width, height) + bytes([8, 6, 0, 0, 0])
+    crc = struct.pack(">I", zlib.crc32(b"IHDR" + ihdr))
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + crc
 
 
-def _image_block(size: int, tag: str = "") -> dict:
-    return {"type": "image_url", "image_url": {"url": _image_url(size, tag)}}
+# An A4 page at 150 dpi. Its 33 header bytes encode to 44 base64 characters
+# with no padding, so a tag and filler can follow in the same payload.
+_PAGE_HEADER_B64 = base64.b64encode(_png_header(1240, 1754)).decode()
+
+
+def _image_url(size: int, tag: str = "", page: bool = False) -> str:
+    header = _PAGE_HEADER_B64 if page else ""
+    return "data:image/png;base64," + header + tag + "A" * size
+
+
+def _image_block(size: int, tag: str = "", page: bool = False) -> dict:
+    return {"type": "image_url", "image_url": {"url": _image_url(size, tag, page)}}
 
 
 def _image_run(n_searches: int = 20, image_bytes: int = 300_000) -> list[dict]:
@@ -1372,7 +1397,7 @@ def _image_run(n_searches: int = 20, image_bytes: int = 300_000) -> list[dict]:
             call_id,
             [
                 {"type": "text", "text": f"[page {i}] " + "clause text " * 120},
-                _image_block(image_bytes, tag=f"IMG{i:02d}"),
+                _image_block(image_bytes, tag=f"IMG{i:02d}", page=True),
             ],
         )
         messages.append(tool_msg)
@@ -1389,8 +1414,9 @@ def _image_tags(messages: list[dict]) -> list[str]:
             continue
         for block in content:
             if isinstance(block, dict) and block.get("type") == "image_url":
-                url = block["image_url"]["url"]
-                tags.append(url.split(",", 1)[1][:5])
+                payload = block["image_url"]["url"].split(",", 1)[1]
+                payload = payload.removeprefix(_PAGE_HEADER_B64)
+                tags.append(payload[:5])
     return tags
 
 
@@ -1405,6 +1431,8 @@ _TASK = {"role": "user", "content": _QUESTION}
 
 class TestImageHeavyRunEstimate:
     def test_estimate_is_tens_of_thousands_not_millions(self):
+        # 20 page images at ceil(1240 * 1754 / 750) = 2,900 tokens each, plus
+        # the searches' text. Measured by base64 length it was ~1.5M.
         messages = _image_run()
         assert 20_000 < estimate_token_count(messages) < 100_000
 
@@ -1421,7 +1449,7 @@ class TestImageHeavyRunEstimate:
 class TestTaskSurvivesTruncation:
     def test_truncation_keeps_the_question_verbatim(self):
         messages = _image_run()
-        target = 8_000  # genuinely over budget: the run is ~40k
+        target = 8_000  # genuinely over budget: the run is ~66k
         result = truncate_messages(messages, target, task_message=_TASK)
         assert result is not messages
         assert estimate_token_count(result) <= target
@@ -1545,7 +1573,7 @@ class TestInlineImageByteBudget:
 
     def test_counts_inline_image_bytes(self):
         messages = _image_run(n_searches=3, image_bytes=1_000)
-        per_image = len(_image_url(1_000, "IMG00"))
+        per_image = len(_image_url(1_000, "IMG00", page=True))
         assert compaction.inline_image_bytes(messages) == 3 * per_image
 
     def test_removes_oldest_images_first_and_keeps_newest(self):
