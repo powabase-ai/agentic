@@ -119,11 +119,12 @@ class LiteLLMReranker(Reranker):
         documents: list[str],
         top_n: int | None = None,
     ) -> list[RerankResult]:
-        """Async version of rerank (via run_in_executor)."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.rerank, query, documents, top_n
-        )
+        """Async version of rerank, run in a worker thread.
+
+        ``asyncio.to_thread`` copies the caller's context, so litellm
+        callbacks see its contextvars.
+        """
+        return await asyncio.to_thread(self.rerank, query, documents, top_n)
 
 
 class CohereReranker(LiteLLMReranker):

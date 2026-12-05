@@ -1697,7 +1697,14 @@ class Agent:
                 finally:
                     yield_queue.put(sentinel)
 
-            worker = threading.Thread(target=_worker, daemon=True)
+            # Run the worker in a COPY of the caller's context, as the
+            # concurrent-tool path does. The stream is consumed on this
+            # thread, so litellm's callbacks are fired from it; a bare Thread
+            # starts with an empty context, and those callbacks would read
+            # every ContextVar the caller set at its default.
+            worker = threading.Thread(
+                target=contextvars.copy_context().run, args=(_worker,), daemon=True
+            )
             worker.start()
 
             try:

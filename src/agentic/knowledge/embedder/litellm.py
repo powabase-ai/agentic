@@ -182,10 +182,10 @@ class LiteLLMEmbedder(Embedder):
         """
         Async version of embed (implements ABC).
 
-        Uses asyncio to run the sync embedding in a thread pool.
+        Runs the sync embedding in a worker thread. ``asyncio.to_thread``
+        copies the caller's context, so litellm callbacks see its contextvars.
         """
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self.embed, text)
+        return await asyncio.to_thread(self.embed, text)
 
     # Alias for backwards compatibility
     async_embed = aembed
@@ -194,10 +194,10 @@ class LiteLLMEmbedder(Embedder):
         """
         Async version of embed_batch (implements ABC).
 
-        Uses asyncio to run the sync embedding in a thread pool.
+        Runs the sync embedding in a worker thread. ``asyncio.to_thread``
+        copies the caller's context, so litellm callbacks see its contextvars.
         """
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self.embed_batch, texts)
+        return await asyncio.to_thread(self.embed_batch, texts)
 
     # Alias for backwards compatibility
     async_embed_batch = aembed_batch
