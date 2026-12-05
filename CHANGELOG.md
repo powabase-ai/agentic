@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/powabase-ai/agentic/compare/v0.8.0...v0.8.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* run stream()'s worker thread in the caller's context ([#2](https://github.com/powabase-ai/agentic/issues/2)) ([dd63a30](https://github.com/powabase-ai/agentic/commit/dd63a301d1dfb0feaf85ea0d55fe7825066b7be7))
+
 ## [0.8.0](https://github.com/powabase-ai/agentic/compare/v0.7.0...v0.8.0) (2026-12-04)
 
 
