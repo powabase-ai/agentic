@@ -260,11 +260,13 @@ if BERGET_PROVIDER_REGISTERED:
 #   entries for these models; the pinned litellm (1.103.2) has neither. A
 #   process whose import-time download of the live map succeeds therefore
 #   starts with litellm's entries, which the guard leaves in place. They are
-#   copied from Lyceum's model list and lack what was measured against the
-#   API here (the reasoning_effort levels and the context window the API
-#   enforces), so those keys alone (_LYCEUM_MEASURED_KEYS) are written over
-#   whichever entry is in the map. Once the pinned litellm ships the provider
-#   and its entries carry these values, this section can be deleted.
+#   copied from Lyceum's model list, not measured: they have no
+#   reasoning_effort levels and state a larger context window than the API
+#   enforces. So the keys measured against the API here (_LYCEUM_MEASURED_KEYS:
+#   the context window, the reasoning_effort levels and image input) are
+#   written over whichever entry is in the map. Once the pinned litellm ships
+#   the provider and its entries carry these values, this section can be
+#   deleted.
 
 # The reasoning_effort values Lyceum accepts (verified live 2026-12-06). Both
 # GLM models take all seven.
@@ -354,13 +356,20 @@ def _register_lyceum_provider() -> bool:
 LYCEUM_PROVIDER_REGISTERED: bool = _register_lyceum_provider()
 
 # The keys of a LYCEUM_MODELS entry that were measured against the API. They
-# hold whichever entry is in litellm's model map.
-_LYCEUM_MEASURED_KEYS = ("max_input_tokens", "reasoning_effort_levels")
+# hold whichever entry is in litellm's model map. supports_vision is among
+# them so that GLM-5.3, which answers an image part with HTTP 400, is never
+# reported as taking images, whatever an entry of litellm's says; Kimi K3.1
+# Pro and GLM-5.3 Flash take them (all three measured 2026-12-06).
+_LYCEUM_MEASURED_KEYS = (
+    "max_input_tokens",
+    "reasoning_effort_levels",
+    "supports_vision",
+)
 
 if LYCEUM_PROVIDER_REGISTERED:
     _register_models(LYCEUM_MODELS)
     # register_model merges into an existing entry: every other key of an
-    # entry litellm already has (prices, capabilities) is left as it is.
+    # entry litellm already has (prices, other capabilities) is left as it is.
     litellm.register_model(
         {
             model: {key: entry[key] for key in _LYCEUM_MEASURED_KEYS}

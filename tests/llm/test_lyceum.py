@@ -209,9 +209,10 @@ def test_an_existing_model_entry_keeps_all_but_the_measured_keys(
     restore_lyceum_registrations,
 ):
     """litellm's live cost map already describes these models, from Lyceum's
-    model list. Such an entry stays, prices included; only the context window
-    the API enforces and the reasoning_effort levels it accepts are written
-    over it, so both hold whichever entry the process started with."""
+    model list. Such an entry stays, prices included; only what was measured
+    against the API (the context window it enforces, the reasoning_effort
+    levels it accepts, image input) is written over it, so those hold
+    whichever entry the process started with."""
     theirs = {
         "litellm_provider": "lyceum",
         "mode": "chat",
@@ -235,6 +236,31 @@ def test_an_existing_model_entry_keeps_all_but_the_measured_keys(
     assert tuple(entry["reasoning_effort_levels"]) == _KIMI_EFFORTS
     assert supported_reasoning_efforts(KIMI) == frozenset(_KIMI_EFFORTS)
     assert normalize_reasoning_effort("xhigh", KIMI) == "max"
+
+
+@pytest.mark.parametrize(
+    ("model", "takes_images"), [(GLM, False), (KIMI, True), (FLASH, True)]
+)
+def test_image_input_is_as_measured_whatever_an_existing_entry_says(
+    restore_lyceum_registrations, model, takes_images
+):
+    """GLM-5.3 answers an image part with HTTP 400; the other two take
+    images. An entry already in litellm's map that says otherwise is
+    corrected, so supports_vision can't report GLM-5.3 as taking images."""
+    litellm.model_cost[model] = {
+        "litellm_provider": "lyceum",
+        "mode": "chat",
+        "max_input_tokens": 1_048_576,
+        "max_output_tokens": 65_536,
+        "supports_reasoning": True,
+        "supports_vision": not takes_images,
+    }
+    if hasattr(litellm.get_model_info, "cache_clear"):
+        litellm.get_model_info.cache_clear()
+    importlib.reload(setup)
+
+    assert litellm.model_cost[model]["supports_vision"] is takes_images
+    assert litellm.supports_vision(model=model) is takes_images
 
 
 def test_registration_is_idempotent(restore_lyceum_registrations):
