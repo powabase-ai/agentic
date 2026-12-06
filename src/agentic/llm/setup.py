@@ -15,7 +15,7 @@ prefix and extra_body is used instead — see agentic/llm/routing.py (Task 4).
 import copy
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
 
@@ -207,13 +207,15 @@ def _register_openai_like_provider(
         JSONProviderRegistry.load()  # no-op once litellm has loaded it
         providers = JSONProviderRegistry._providers
         if provider not in providers:
-            providers[provider] = SimpleProviderConfig(
-                provider,
-                {
-                    "base_url": base_url,
-                    "api_key_env": api_key_env,
-                    "api_base_env": api_base_env,
-                },
+            providers[provider] = _ADDED_PROVIDER_CONFIGS[provider] = (
+                SimpleProviderConfig(
+                    provider,
+                    {
+                        "base_url": base_url,
+                        "api_key_env": api_key_env,
+                        "api_base_env": api_base_env,
+                    },
+                )
             )
     except Exception:
         logger.warning(
@@ -241,18 +243,64 @@ def _register_models(models: dict[str, dict]) -> None:
         litellm.register_model(missing)
 
 
+# The SimpleProviderConfig this module put into litellm's registry, by
+# provider; a provider litellm already had is not in it.
+_ADDED_PROVIDER_CONFIGS: dict[str, object] = {}
+
+
+def _register_provider_models(
+    provider: str, model_ids: tuple[str, ...], register: Callable[[], None]
+) -> bool:
+    """Run ``register`` (the provider's register_model calls). Should litellm
+    refuse, log a warning instead of breaking ``import agentic``, and take the
+    provider back out: its ids would otherwise be callable with no entry in
+    the model map (no price, no capabilities). False in that case."""
+    absent = [model for model in model_ids if model not in litellm.model_cost]
+    try:
+        register()
+    except Exception:
+        logger.warning(
+            "%s_models_not_registered: litellm.register_model refused the %s "
+            "models; %s/ models will not resolve",
+            provider,
+            provider,
+            provider,
+            exc_info=True,
+        )
+        for model in absent:
+            litellm.model_cost.pop(model, None)
+        added = _ADDED_PROVIDER_CONFIGS.pop(provider, None)
+        try:
+            from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+            if (
+                added is not None
+                and JSONProviderRegistry._providers.get(provider) is added
+            ):
+                del JSONProviderRegistry._providers[provider]
+        except Exception:
+            logger.debug("%s_provider_not_removed", provider, exc_info=True)
+        return False
+    return True
+
+
 def _register_berget_provider() -> bool:
     return _register_openai_like_provider(
-        BERGET_PROVIDER, BERGET_API_BASE_DEFAULT, "BERGET_API_KEY", "BERGET_API_BASE"
+        BERGET_PROVIDER,
+        BERGET_API_BASE_DEFAULT,
+        OPENAI_LIKE_PROVIDER_KEY_ENVS[BERGET_PROVIDER],
+        "BERGET_API_BASE",
     )
 
 
-# False when litellm's openai_like registry could not take the provider;
-# berget/ ids are then neither callable nor described in litellm's model map.
-BERGET_PROVIDER_REGISTERED: bool = _register_berget_provider()
-
-if BERGET_PROVIDER_REGISTERED:
-    _register_models(BERGET_MODELS)
+# False when litellm's openai_like registry could not take the provider, or
+# litellm refused its models; berget/ ids are then neither callable nor
+# described in litellm's model map.
+BERGET_PROVIDER_REGISTERED: bool = _register_berget_provider() and (
+    _register_provider_models(
+        BERGET_PROVIDER, BERGET_MODEL_IDS, lambda: _register_models(BERGET_MODELS)
+    )
+)
 
 
 # ===== Lyceum: a second OpenAI-compatible provider litellm doesn't know =====
@@ -297,6 +345,10 @@ LYCEUM_REASONING_EFFORT_LEVELS: tuple[str, ...] = (
 # Declaring only the levels it takes makes routing.normalize_reasoning_effort
 # send the nearest one instead: minimal -> low, xhigh -> max.
 LYCEUM_KIMI_REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    # `none` is accepted although the 400 for `minimal` or `xhigh` says the
+    # supported values are `low`, `medium`, `high` and `max`: Kimi K3.1 Pro
+    # with reasoning_effort "none" returned HTTP 200 with 0 reasoning tokens
+    # (measured 2026-12-06, as a raw request and through agentic).
     "none",
     "low",
     "medium",
@@ -359,14 +411,12 @@ LYCEUM_MODEL_IDS: tuple[str, ...] = tuple(LYCEUM_MODELS)
 
 def _register_lyceum_provider() -> bool:
     return _register_openai_like_provider(
-        LYCEUM_PROVIDER, LYCEUM_API_BASE_DEFAULT, "LYCEUM_API_KEY", "LYCEUM_API_BASE"
+        LYCEUM_PROVIDER,
+        LYCEUM_API_BASE_DEFAULT,
+        OPENAI_LIKE_PROVIDER_KEY_ENVS[LYCEUM_PROVIDER],
+        "LYCEUM_API_BASE",
     )
 
-
-# False when litellm's openai_like registry could not take the provider;
-# lyceum/ ids are then not callable and agentic adds nothing to litellm's
-# model map for them.
-LYCEUM_PROVIDER_REGISTERED: bool = _register_lyceum_provider()
 
 # The keys of a LYCEUM_MODELS entry that were measured against the API. They
 # hold whichever entry is in litellm's model map. supports_vision is among
@@ -379,13 +429,32 @@ _LYCEUM_MEASURED_KEYS = (
     "supports_vision",
 )
 
-if LYCEUM_PROVIDER_REGISTERED:
-    _register_models(LYCEUM_MODELS)
-    # register_model merges into an existing entry: every other key of an
-    # entry litellm already has (prices, other capabilities) is left as it is.
+
+def _register_lyceum_models() -> None:
+    """One register_model call: the full entry for a model litellm's map
+    lacks, only the measured keys for one it has. register_model merges into
+    an existing entry, so every other key of litellm's entry (prices, other
+    capabilities) is left as it is.
+
+    One payload per model, because litellm keeps each model's latest payload
+    and replays it after a cost-map refresh: a second, measured-keys-only call
+    would replace the full entry there, and a refresh that drops a Lyceum id
+    would then leave a three-key stub (no prices, no reasoning)."""
     litellm.register_model(
         {
-            model: {key: entry[key] for key in _LYCEUM_MEASURED_KEYS}
+            model: copy.deepcopy(entry)
+            if model not in litellm.model_cost
+            else {key: copy.deepcopy(entry[key]) for key in _LYCEUM_MEASURED_KEYS}
             for model, entry in LYCEUM_MODELS.items()
         }
     )
+
+
+# False when litellm's openai_like registry could not take the provider, or
+# litellm refused its models; lyceum/ ids are then not callable and agentic
+# adds nothing to litellm's model map for them.
+LYCEUM_PROVIDER_REGISTERED: bool = _register_lyceum_provider() and (
+    _register_provider_models(
+        LYCEUM_PROVIDER, LYCEUM_MODEL_IDS, _register_lyceum_models
+    )
+)

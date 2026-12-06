@@ -32,22 +32,25 @@ _TOO_MANY_IMAGES_PATTERNS = ["many-image requests"]
 # fewer images (``is_request_too_large``, ``is_too_many_images``) and, if the
 # provider still refuses, falls through to the recovery for a prompt that is
 # too long.
-#
-# "exceeds the model's context window" is Lyceum's refusal of a prompt over
-# the window: HTTP 400, error type ``bad_request_error`` (the type of every
-# bad parameter there), no ``error.code``, so only the message tells it apart:
-# "This conversation (1,056,001 tokens) exceeds the model's context window
-# (1,000,000 tokens). ..." (measured 2026-12-06).
 _PROMPT_TOO_LONG_PATTERNS = [
     "prompt is too long",
     "context_length_exceeded",
     "maximum context length",
-    "exceeds the model's context window",
     "413",
     "too many tokens",
     *_REQUEST_TOO_LARGE_PATTERNS,
     *_TOO_MANY_IMAGES_PATTERNS,
 ]
+# Lyceum's refusal of a prompt over the window: HTTP 400, error type
+# ``bad_request_error`` (the type of every bad parameter there), no
+# ``error.code``, so only the message tells it apart: "This conversation
+# (1,056,001 tokens) exceeds the model's context window (1,000,000 tokens).
+# ..." (measured 2026-12-06). Matched as two parts without the apostrophe:
+# the text reaches classify_error as the repr of the response body, which
+# writes it ``model\'s`` once the message also holds a double quote, and a
+# typographic apostrophe would miss as well.
+_CONTEXT_WINDOW_OVERFLOW_PARTS = ("exceeds the model", "context window")
+
 _MAX_OUTPUT_PATTERNS = ["max_tokens", "maximum output", "output token limit"]
 _AUTH_PATTERNS = [
     "invalid api key",
@@ -83,6 +86,8 @@ def classify_error(error: Exception | None) -> str | None:
     for p in _PROMPT_TOO_LONG_PATTERNS:
         if p in msg:
             return "prompt_too_long"
+    if all(part in msg for part in _CONTEXT_WINDOW_OVERFLOW_PARTS):
+        return "prompt_too_long"
     for p in _MAX_OUTPUT_PATTERNS:
         if p in msg:
             return "max_output_tokens"

@@ -146,6 +146,8 @@ def test_model_info_and_capabilities(model):
     assert info["litellm_provider"] == "lyceum"
     assert info["max_input_tokens"] == _CONTEXT
     assert info["max_output_tokens"] == 65_536
+    assert info["max_tokens"] == 65_536
+    assert info["supports_tool_choice"] is True
     assert info["input_cost_per_token"] == pytest.approx(_PRICES[model]["in"])
     assert info["cache_read_input_token_cost"] == pytest.approx(
         _PRICES[model]["cached"]
@@ -293,7 +295,7 @@ def test_model_entries_share_no_mutable_state_with_litellm():
 
 
 def test_a_failed_provider_registration_registers_no_models(
-    monkeypatch, restore_lyceum_registrations
+    restore_lyceum_registrations,
 ):
     """Without the provider, lyceum/ ids can't be called, so agentic must
     not add them to litellm's model map (validators would accept them)."""
@@ -302,14 +304,54 @@ def test_a_failed_provider_registration_registers_no_models(
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
     JSONProviderRegistry._providers.pop(LYCEUM_PROVIDER, None)
-    monkeypatch.setitem(sys.modules, "litellm.llms.openai_like.json_loader", None)
-
-    importlib.reload(setup)
+    # Undone when the block exits, even on a failure, so the fixture's
+    # reload registers lyceum again.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "litellm.llms.openai_like.json_loader", None)
+        importlib.reload(setup)
 
     assert setup.LYCEUM_PROVIDER_REGISTERED is False
     for model in LYCEUM_MODEL_IDS:
         assert model not in litellm.model_cost
-    monkeypatch.undo()  # let the fixture's reload register lyceum again
+
+
+def test_a_refused_model_registration_warns_and_leaves_berget_up(
+    restore_lyceum_registrations, caplog
+):
+    """litellm is a floor, not a pin: should its register_model refuse a
+    lyceum/ entry, `import agentic` still succeeds and Berget is untouched.
+    Lyceum is taken out whole: no provider (the ids would be callable with
+    no price), no model entries, LYCEUM_PROVIDER_REGISTERED False."""
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+
+    for model in LYCEUM_MODEL_IDS:
+        litellm.model_cost.pop(model, None)
+    JSONProviderRegistry._providers.pop(LYCEUM_PROVIDER, None)
+    real_register_model = litellm.register_model
+
+    def register_model(model_cost, **kwargs):
+        lyceum = [m for m in model_cost if m.startswith("lyceum/")]
+        if lyceum:
+            # Fails part-way, after litellm took the first entry.
+            real_register_model({lyceum[0]: model_cost[lyceum[0]]}, **kwargs)
+            raise RuntimeError("refused")
+        return real_register_model(model_cost, **kwargs)
+
+    with (
+        pytest.MonkeyPatch.context() as mp,
+        caplog.at_level(logging.WARNING, logger="agentic.llm.setup"),
+    ):
+        mp.setattr(litellm, "register_model", register_model)
+        importlib.reload(setup)
+
+    assert setup.LYCEUM_PROVIDER_REGISTERED is False
+    assert LYCEUM_PROVIDER not in JSONProviderRegistry._providers
+    for model in LYCEUM_MODEL_IDS:
+        assert model not in litellm.model_cost
+    assert "lyceum_models_not_registered" in caplog.text
+    assert setup.BERGET_PROVIDER_REGISTERED is True
+    assert litellm.get_llm_provider("berget/zai-org/GLM-5.3-Flash")[1] == "berget"
+    assert litellm.supports_reasoning(model="berget/zai-org/GLM-5.3-Flash") is True
 
 
 def test_a_missing_registry_warns_instead_of_failing(monkeypatch, caplog):
@@ -345,6 +387,79 @@ def test_fresh_import_registers_lyceum_on_the_bundled_map():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
+
+
+def test_a_cost_map_refresh_keeps_the_full_entries():
+    """litellm replays each registration after a cost-map refresh. On a
+    bundled-map start agentic registers the full entries; a refresh to a map
+    without the Lyceum ids (litellm's background retry after a failed
+    import-time download) must restore them whole, not as stubs of the
+    measured keys."""
+    code = (
+        "import os; os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] = 'True'; "
+        "import litellm; import agentic; "
+        "from litellm.litellm_core_utils.get_model_cost_map import "
+        "adopt_model_cost_map; "
+        "from agentic.llm.setup import LYCEUM_MODELS; "
+        "new = {k: v for k, v in litellm.model_cost.items() "
+        "if not k.startswith('lyceum/')}; "
+        "adopt_model_cost_map(new); "
+        "litellm.get_model_info.cache_clear() "
+        "if hasattr(litellm.get_model_info, 'cache_clear') else None; "
+        "import json; print(json.dumps({m: {k: litellm.model_cost[m].get(k) "
+        "for k in e} for m, e in LYCEUM_MODELS.items()}))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    after = json.loads(result.stdout)
+    for model, entry in setup.LYCEUM_MODELS.items():
+        expected = json.loads(json.dumps(entry))  # tuples as lists
+        assert after[model] == expected, model
+
+
+def test_a_cost_map_refresh_keeps_litellm_entries_and_the_measured_keys():
+    """A start on a map that already has litellm's own Lyceum entries
+    registers only the measured keys over them; a refresh to such a map
+    again keeps litellm's prices and the measured keys."""
+    theirs = {
+        "litellm_provider": "lyceum",
+        "mode": "chat",
+        "max_input_tokens": 1_048_576,
+        "max_output_tokens": 65_536,
+        "input_cost_per_token": 9e-06,
+        "output_cost_per_token": 9e-05,
+        "supports_reasoning": True,
+        "supports_vision": True,
+    }
+    code = (
+        "import os; os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] = 'True'; "
+        "import json; import litellm; "
+        f"theirs = json.loads({json.dumps(json.dumps(theirs))}); "
+        f"models = {MODELS!r}; "
+        "litellm.model_cost.update({m: dict(theirs) for m in models}); "
+        "import agentic; "
+        "from litellm.litellm_core_utils.get_model_cost_map import "
+        "adopt_model_cost_map; "
+        "new = dict(litellm.model_cost); "
+        "new.update({m: dict(theirs) for m in models}); "
+        "adopt_model_cost_map(new); "
+        "print(json.dumps({m: litellm.model_cost[m] for m in models}, default=list))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    after = json.loads(result.stdout)
+    for model in MODELS:
+        assert after[model]["input_cost_per_token"] == 9e-06
+        assert after[model]["output_cost_per_token"] == 9e-05
+        assert after[model]["max_input_tokens"] == _CONTEXT
+        assert after[model]["reasoning_effort_levels"] == list(_EFFORTS[model])
+        assert after[model]["supports_vision"] is (model != GLM)
 
 
 # ===== How agentic treats a Lyceum model =====
@@ -410,6 +525,58 @@ def test_an_unregistered_lyceum_model_gets_no_forced_effort():
         )
 
     assert "reasoning_effort" not in json.loads(sent[0].content)
+
+
+@pytest.fixture
+def other_lyceum_model():
+    """A lyceum/ id agentic doesn't register, described the way litellm's
+    live cost map describes its Lyceum models: reasoning, no levels."""
+    model = "lyceum/moonshotai/kimi-k2.7-code"
+    litellm.model_cost[model] = {
+        "litellm_provider": "lyceum",
+        "mode": "chat",
+        "max_input_tokens": 262_144,
+        "max_output_tokens": 65_536,
+        "supports_reasoning": True,
+        "supports_function_calling": True,
+    }
+    if hasattr(litellm.get_model_info, "cache_clear"):
+        litellm.get_model_info.cache_clear()
+    yield model
+    litellm.model_cost.pop(model, None)
+    if hasattr(litellm.get_model_info, "cache_clear"):
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("requested", _ALL_EFFORTS)
+def test_another_lyceum_model_without_declared_levels_gets_no_effort(
+    other_lyceum_model, requested
+):
+    """Nothing says which levels such a model takes, and litellm checks no
+    effort for an openai_like provider: none is sent, which Lyceum accepts."""
+    model = other_lyceum_model
+
+    assert normalize_reasoning_effort(requested, model) is None
+    assert reasoning_call_kwargs(requested, model) == {}
+    sent, (p1, p2) = _intercept(model)
+    with p1, p2:
+        output = _agent(model, requested).run("hi")
+
+    assert output.content == "hello"
+    assert "reasoning_effort" not in json.loads(sent[0].content)
+
+
+def test_another_lyceum_model_with_declared_levels_gets_them(other_lyceum_model):
+    """An entry that does declare its levels is followed."""
+    model = other_lyceum_model
+    litellm.model_cost[model]["reasoning_effort_levels"] = ["low", "high"]
+    if hasattr(litellm.get_model_info, "cache_clear"):
+        litellm.get_model_info.cache_clear()
+
+    assert reasoning_call_kwargs("xhigh", model) == {
+        "reasoning_effort": "high",
+        "allowed_openai_params": ["reasoning_effort"],
+    }
 
 
 @pytest.mark.parametrize("model", MODELS)

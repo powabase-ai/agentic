@@ -258,7 +258,9 @@ def normalize_reasoning_effort(reasoning_effort: str | None, model: str) -> str 
       nothing there means its (stronger) default.
     - A value outside every provider's vocabulary is dropped: sending no
       effort is accepted everywhere.
-    - With no capability data for the model, the value passes through.
+    - With no capability data for the model, the value passes through,
+      except on a provider in ``OPENAI_LIKE_PROVIDERS`` (Berget, Lyceum),
+      where only a model whose entry declares its levels gets an effort.
     """
     if reasoning_effort is None:
         return None
@@ -273,6 +275,17 @@ def normalize_reasoning_effort(reasoning_effort: str | None, model: str) -> str 
         return None
     capability = _reasoning_capability(model)
     if capability is None or capability.efforts is None:
+        if _openai_like_provider(model) is not None:
+            # agentic declares the levels of every Berget and Lyceum model it
+            # registers. Another id of these providers (litellm's live cost
+            # map lists more Lyceum models) has none, and litellm's checks
+            # don't apply to an openai_like provider, so an effort would go
+            # out unchecked: send none, which the provider accepts.
+            logger.debug(
+                "reasoning_effort_adjusted",
+                extra={"model": model, "requested_effort": effort, "sent_effort": None},
+            )
+            return None
         return effort
     supported = capability.efforts
     if effort in supported:

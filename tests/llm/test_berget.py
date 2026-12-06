@@ -212,7 +212,7 @@ def test_model_entries_share_no_mutable_state_with_litellm():
 
 
 def test_a_failed_provider_registration_registers_no_models(
-    monkeypatch, restore_berget_registrations
+    restore_berget_registrations,
 ):
     """Without the provider, berget/ ids can't be called, so litellm's model
     map must not describe them either (validators would accept them)."""
@@ -221,14 +221,15 @@ def test_a_failed_provider_registration_registers_no_models(
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
     JSONProviderRegistry._providers.pop(BERGET_PROVIDER, None)
-    monkeypatch.setitem(sys.modules, "litellm.llms.openai_like.json_loader", None)
-
-    importlib.reload(setup)
+    # Undone when the block exits, even on a failure, so the fixture's
+    # reload registers berget again.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "litellm.llms.openai_like.json_loader", None)
+        importlib.reload(setup)
 
     assert setup.BERGET_PROVIDER_REGISTERED is False
     for model in BERGET_MODEL_IDS:
         assert model not in litellm.model_cost
-    monkeypatch.undo()  # let the fixture's reload register berget again
 
 
 def test_a_missing_registry_warns_instead_of_failing(monkeypatch, caplog):
@@ -312,6 +313,26 @@ def test_an_unregistered_berget_model_gets_no_forced_effort():
         )
 
     assert "reasoning_effort" not in json.loads(sent[0].content)
+
+
+def test_a_berget_model_without_declared_levels_gets_no_effort():
+    """A berget/ id whose entry says it reasons but declares no levels gets
+    no effort: litellm checks none for an openai_like provider, so it would
+    go out unchecked."""
+    model = "berget/foo/reasoner"
+    litellm.model_cost[model] = {
+        "litellm_provider": "berget",
+        "mode": "chat",
+        "supports_reasoning": True,
+    }
+    if hasattr(litellm.get_model_info, "cache_clear"):
+        litellm.get_model_info.cache_clear()
+    try:
+        assert reasoning_call_kwargs("xhigh", model) == {}
+    finally:
+        litellm.model_cost.pop(model, None)
+        if hasattr(litellm.get_model_info, "cache_clear"):
+            litellm.get_model_info.cache_clear()
 
 
 def test_other_providers_get_no_allow_list():
