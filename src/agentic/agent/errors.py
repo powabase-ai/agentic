@@ -2,13 +2,44 @@
 
 from __future__ import annotations
 
+# A request refused for its size in bytes, not in tokens. The Claude API
+# documents the 413 error type ``request_too_large`` ("Request exceeds the
+# maximum allowed number of bytes", https://platform.claude.com/docs/en/api/errors);
+# the others are the HTTP reason phrases for status 413. LiteLLM maps this
+# provider's 413 to a BadRequestError, so the status code itself is usually
+# gone and only the text is left.
+_REQUEST_TOO_LARGE_PATTERNS = [
+    "request_too_large",
+    "request too large",
+    "request entity too large",
+    "payload too large",
+    "content too large",
+]
+
+# A request refused because of how many images it carries. One pattern only,
+# the one that provider documentation states: on the Claude API a request with
+# more than 20 images gets a lower per-image dimension limit, and an image
+# over it is "rejected with an invalid_request_error whose message references
+# 'many-image requests'"; keeping the request to 20 images or fewer is the
+# documented way out
+# (https://platform.claude.com/docs/en/build-with-claude/vision). The
+# documentation checked (Claude API, OpenAI) does not give the text of the
+# error for exceeding the per-request image count itself, so none is matched
+# here; ``AGENT_MAX_IMAGES_PER_REQUEST`` is the way to stay under such a limit.
+_TOO_MANY_IMAGES_PATTERNS = ["many-image requests"]
+
+# Both kinds above are listed here too: the loop first answers them by sending
+# fewer images (``is_request_too_large``, ``is_too_many_images``) and, if the
+# provider still refuses, falls through to the recovery for a prompt that is
+# too long.
 _PROMPT_TOO_LONG_PATTERNS = [
     "prompt is too long",
     "context_length_exceeded",
     "maximum context length",
     "413",
-    "request too large",
     "too many tokens",
+    *_REQUEST_TOO_LARGE_PATTERNS,
+    *_TOO_MANY_IMAGES_PATTERNS,
 ]
 _MAX_OUTPUT_PATTERNS = ["max_tokens", "maximum output", "output token limit"]
 _AUTH_PATTERNS = [
@@ -34,6 +65,8 @@ def classify_error(error: Exception | None) -> str | None:
     if error_type in ("Timeout", "APITimeoutError"):
         return "unrecoverable"
     msg = str(error).lower()
+    if getattr(error, "status_code", None) == 413:
+        return "prompt_too_long"
     for p in _PROMPT_TOO_LONG_PATTERNS:
         if p in msg:
             return "prompt_too_long"
@@ -46,6 +79,30 @@ def classify_error(error: Exception | None) -> str | None:
     if "server error" in msg or "500" in msg or "502" in msg or "503" in msg:
         return "model_error"
     return "unrecoverable"
+
+
+def is_request_too_large(error: Exception | None) -> bool:
+    """Whether the provider refused the request for its size in bytes.
+
+    Such a request is not helped by compaction's token arithmetic: inline
+    images are what makes a request large in bytes and they are cheap in
+    tokens. The loop sends fewer of them instead.
+    """
+    if error is None:
+        return False
+    if getattr(error, "status_code", None) == 413:
+        return True
+    msg = str(error).lower()
+    return any(p in msg for p in _REQUEST_TOO_LARGE_PATTERNS)
+
+
+def is_too_many_images(error: Exception | None) -> bool:
+    """Whether the provider refused the request because of the number of
+    images in it (see ``_TOO_MANY_IMAGES_PATTERNS`` for what is matched)."""
+    if error is None:
+        return False
+    msg = str(error).lower()
+    return any(p in msg for p in _TOO_MANY_IMAGES_PATTERNS)
 
 
 def classify_finish_reason(finish_reason: str | None) -> str | None:

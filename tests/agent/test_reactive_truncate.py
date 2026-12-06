@@ -93,7 +93,7 @@ def test_truncate_event_reports_not_succeeded_when_it_bailed_out():
     """truncate_messages returns its input object when a postcondition guard
     trips — the event must not claim a truncation that did not happen."""
     with patch(
-        "agentic.agent.agent.truncate_messages", side_effect=lambda msgs, _t: msgs
+        "agentic.agent.agent.truncate_messages", side_effect=lambda msgs, _t, **kw: msgs
     ):
         events = _run_with_compaction(lambda messages, **kw: messages)
     truncs = [e for e in events if e.get("type") == "reactive_truncate"]
@@ -110,7 +110,7 @@ def test_truncate_event_reports_not_succeeded_when_nothing_shrank():
         "agentic.agent.agent.truncate_messages",
         # New list object, byte-identical content — exactly what a no-op
         # rebuild produces.
-        side_effect=lambda msgs, _t: [dict(m) for m in msgs],
+        side_effect=lambda msgs, _t, **kw: [dict(m) for m in msgs],
     ):
         events = _run_with_compaction(lambda messages, **kw: messages)
     truncs = [e for e in events if e.get("type") == "reactive_truncate"]
@@ -224,7 +224,7 @@ def test_reactive_branch_terminates_when_compaction_never_shrinks():
         ),
         patch(
             "agentic.agent.agent.truncate_messages",
-            side_effect=lambda msgs, _t: [dict(m) for m in msgs],
+            side_effect=lambda msgs, _t, **kw: [dict(m) for m in msgs],
         ),
         patch.dict("os.environ", {"AGENT_LLM_STREAMING_ENABLED": "false"}),
     ):
