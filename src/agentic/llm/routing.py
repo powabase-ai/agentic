@@ -413,7 +413,7 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
                                   "allowed_openai_params" for a reasoning
                                   model on a provider in
                                   agentic.llm.setup.OPENAI_LIKE_PROVIDERS
-                                  (Berget)
+                                  (Berget, Lyceum)
 
     The Responses-path packing is required because litellm 1.83.14 silently
     drops top-level `reasoning_effort` when the call routes through the

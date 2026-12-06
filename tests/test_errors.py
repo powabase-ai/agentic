@@ -25,6 +25,21 @@ class TestClassifyError:
         error = Exception("Error code: 413")
         assert classify_error(error) == "prompt_too_long"
 
+    def test_context_overflow_stated_as_exceeding_the_context_window(self):
+        # Lyceum's wording, as litellm raises it. The error carries no code
+        # and the type of every other bad request, and its token counts must
+        # not be read as a status code.
+        error = Exception(
+            "litellm.BadRequestError: LyceumException - Error code: 400 - "
+            "{'error': {'message': \"This conversation (1,500,503 tokens) "
+            "exceeds the model's context window (1,000,000 tokens). Please "
+            "reduce the conversation length or switch to a model with a "
+            "larger context window.\", 'type': 'bad_request_error', "
+            "'param': None}}"
+        )
+        assert classify_error(error) == "prompt_too_long"
+        assert not is_request_too_large(error)
+
     def test_request_too_large_from_provider_error_type(self):
         # A request over the provider's byte limit is a context problem the
         # reactive path can shrink, not an unrecoverable error.
