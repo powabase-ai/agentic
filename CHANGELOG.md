@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/powabase-ai/agentic/compare/v0.8.1...v0.9.0) (2026-12-06)
+
+
+### Features
+
+* count images by reported usage and pixel size, cap inline images per request, keep the task through compaction ([7b4cb5a](https://github.com/powabase-ai/agentic/commit/7b4cb5a67915432c5f204913df9363f3671aa4fe))
+
 ## [0.8.1](https://github.com/powabase-ai/agentic/compare/v0.8.0...v0.8.1) (2026-12-05)
 
 
