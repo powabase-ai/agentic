@@ -63,7 +63,13 @@ def classify_error(error: Exception | None) -> str | None:
     error_type = type(error).__name__
     if error_type == "RateLimitError":
         return "rate_limit"
-    if error_type in ("AuthenticationError", "PermissionDeniedError"):
+    # MissingProviderKeyError: no key for a Berget / Lyceum model, nothing was
+    # sent (agentic.llm.routing.api_key_kwargs).
+    if error_type in (
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "MissingProviderKeyError",
+    ):
         return "unrecoverable"
     # By type, before the text patterns below: litellm appends "time taken=<s>
     # seconds" to a timeout's message, whose digits read as a 413/5xx status.

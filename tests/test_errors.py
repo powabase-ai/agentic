@@ -40,6 +40,14 @@ class TestClassifyError:
         assert classify_error(error) == "prompt_too_long"
         assert not is_request_too_large(error)
 
+    def test_a_missing_provider_key_is_unrecoverable(self):
+        from agentic.llm import MissingProviderKeyError
+
+        error = MissingProviderKeyError(
+            "lyceum/z-ai/glm-5.3-flash", "lyceum", "LYCEUM_API_KEY"
+        )
+        assert classify_error(error) == "unrecoverable"
+
     def test_request_too_large_from_provider_error_type(self):
         # A request over the provider's byte limit is a context problem the
         # reactive path can shrink, not an unrecoverable error.

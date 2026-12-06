@@ -130,6 +130,8 @@ export LYCEUM_API_KEY="..."  # optional LYCEUM_API_BASE overrides https://api.ly
 
 agentic adds the `berget` and `lyceum` providers to litellm's openai_like provider registry on import. If a litellm upgrade moves that registry, `agentic.llm.setup.BERGET_PROVIDER_REGISTERED` and `LYCEUM_PROVIDER_REGISTERED` are `False`, a warning is logged, and agentic adds no `berget/` or `lyceum/` models to litellm's model map.
 
+A `berget/` or `lyceum/` call with no `api_key` and no `BERGET_API_KEY` / `LYCEUM_API_KEY` raises `agentic.llm.MissingProviderKeyError` before anything is sent: left to itself, litellm would send `OPENAI_API_KEY` to that provider. Code that calls litellm directly for these models should pass the key itself; `agentic.llm.routing.api_key_kwargs(model, api_key)` returns the argument to spread into the call.
+
 The Lyceum models are `lyceum/moonshotai/kimi-k3.1-pro`, `lyceum/z-ai/glm-5.3` (text only, no image input) and `lyceum/z-ai/glm-5.3-flash`. Kimi K3.1 Pro on Lyceum rejects the `reasoning_effort` values `minimal` and `xhigh`, so agentic sends `low` and `max` for them.
 
 Streaming agent model calls time out after `AGENT_LLM_TIMEOUT_SECONDS` (default `300`) without a response. On a stream this bounds the wait for each chunk, not the length of the answer, and it applies per attempt, so litellm's retries still run. `0` or less uses litellm's own default (6000s). Non-streaming calls always use litellm's default, since a timeout there would cap the whole generation.

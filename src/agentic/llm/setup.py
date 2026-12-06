@@ -15,7 +15,9 @@ prefix and extra_body is used instead — see agentic/llm/routing.py (Task 4).
 import copy
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import litellm
 
@@ -111,8 +113,19 @@ BERGET_API_BASE_DEFAULT = "https://api.berget.ai/v1"
 LYCEUM_PROVIDER = "lyceum"
 LYCEUM_API_BASE_DEFAULT = "https://api.lyceum.technology/openai/v1"
 
-# Providers this module adds to litellm's openai_like registry.
-OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset({BERGET_PROVIDER, LYCEUM_PROVIDER})
+# The providers this module adds to litellm's openai_like registry, each with
+# the env var that holds its API key. litellm sends an openai_like provider's
+# request with OPENAI_API_KEY (or litellm.api_key / litellm.openai_key) when
+# the provider's own key is missing, so agentic never lets litellm resolve
+# the key for these: agentic.llm.routing.api_key_kwargs passes it explicitly,
+# or raises MissingProviderKeyError before anything is sent.
+OPENAI_LIKE_PROVIDER_KEY_ENVS: Mapping[str, str] = MappingProxyType(
+    {
+        BERGET_PROVIDER: "BERGET_API_KEY",
+        LYCEUM_PROVIDER: "LYCEUM_API_KEY",
+    }
+)
+OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset(OPENAI_LIKE_PROVIDER_KEY_ENVS)
 
 # Berget bills in EUR per 1M tokens; Powabase accounts in USD. Converted at a
 # fixed 1 EUR = 1.17 USD (December 2026); update with the prices.

@@ -49,6 +49,7 @@ from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
 from agentic.llm.reasoning_extractor import extract_reasoning_artifact
 from agentic.llm.routing import (
+    api_key_kwargs,
     loop_reasoning_call_kwargs,
     maybe_route_through_responses,
     reasoning_call_kwargs,
@@ -945,8 +946,6 @@ class Agent:
                         call_kwargs["tool_choice"] = "none"
                 if response_format is not None:
                     call_kwargs["response_format"] = response_format
-                if self.api_key is not None:
-                    call_kwargs["api_key"] = self.api_key
 
                 # Resolve reasoning effort for the current model (cache hit on
                 # repeat use; fallback models trigger lazy precheck — §3.1.1).
@@ -998,9 +997,12 @@ class Agent:
                     call_kwargs["stream_options"] = {"include_usage": True}
                 call_kwargs.update(_llm_timeout_kwargs(stream=streaming_enabled))
 
-                # Call LLM
+                # Call LLM. The key goes in here, inside the try: a missing
+                # Berget / Lyceum key fails the step like a provider's 401.
                 try:
-                    response = litellm.completion(**call_kwargs)
+                    response = litellm.completion(
+                        **call_kwargs, **api_key_kwargs(routed_model, self.api_key)
+                    )
                     # What this call was sent, unmarked: the usage it reports
                     # describes exactly this request.
                     sent_messages = normalized
@@ -1853,7 +1855,7 @@ class Agent:
                     if self.max_tokens is not None
                     else {}
                 ),
-                **({"api_key": self.api_key} if self.api_key is not None else {}),
+                **api_key_kwargs(self.model, self.api_key),
             )
 
             # Extract response content
@@ -1940,11 +1942,11 @@ class Agent:
             }
             if self.max_tokens is not None:
                 call_kwargs["max_tokens"] = self.max_tokens
-            if self.api_key is not None:
-                call_kwargs["api_key"] = self.api_key
             call_kwargs.update(reasoning_call_kwargs(effort, routed_model))
 
-            response = litellm.completion(**call_kwargs)
+            response = litellm.completion(
+                **call_kwargs, **api_key_kwargs(routed_model, self.api_key)
+            )
 
             def _on_content(d: str) -> None:
                 yield_queue.put(d)
@@ -2092,7 +2094,7 @@ class Agent:
             **_llm_timeout_kwargs(stream=True),
             **sampling_call_kwargs(self.model, self.temperature, None),
             **({"max_tokens": self.max_tokens} if self.max_tokens is not None else {}),
-            **({"api_key": self.api_key} if self.api_key is not None else {}),
+            **api_key_kwargs(self.model, self.api_key),
         )
 
         # Yield chunks as they arrive

@@ -45,9 +45,60 @@ from litellm.router_utils.reasoning_effort_capability import (
 )
 from litellm.utils import get_optional_params
 
-from agentic.llm.setup import OPENAI_LIKE_PROVIDERS
+from agentic.llm.setup import OPENAI_LIKE_PROVIDER_KEY_ENVS, OPENAI_LIKE_PROVIDERS
 
 logger = logging.getLogger(__name__)
+
+
+class MissingProviderKeyError(ValueError):
+    """A call to a model of a provider agentic adds to litellm's openai_like
+    registry (Berget, Lyceum) had no key: no ``api_key`` was passed and the
+    provider's env var is unset or blank. Raised before anything is sent.
+
+    The message names the env var and the model, never a key."""
+
+    def __init__(self, model: str, provider: str, env_var: str) -> None:
+        self.model = model
+        self.provider = provider
+        self.env_var = env_var
+        super().__init__(
+            f"{env_var} is not set and no api_key was passed; "
+            f"not calling {model} without a {provider} key"
+        )
+
+
+def _openai_like_provider(model: str) -> str | None:
+    """The provider of ``model`` when it is one agentic adds to litellm's
+    openai_like registry, else None. By prefix, as litellm resolves these."""
+    provider = model.split("/", 1)[0] if "/" in model else None
+    return provider if provider in OPENAI_LIKE_PROVIDERS else None
+
+
+def api_key_kwargs(model: str, api_key: str | None) -> dict:
+    """The ``api_key`` argument for a litellm call to ``model``: spread it
+    into every ``litellm.completion`` / ``acompletion`` call.
+
+    For a provider in ``OPENAI_LIKE_PROVIDERS`` the key is never left to
+    litellm, which falls back to ``OPENAI_API_KEY`` (or ``litellm.api_key`` /
+    ``litellm.openai_key``) when the provider's own key is missing and would
+    send that key to the third-party endpoint. The explicit ``api_key`` is
+    used, else the provider's env var (``BERGET_API_KEY``,
+    ``LYCEUM_API_KEY``), read the way litellm reads it; a blank value counts
+    as missing. With neither, ``MissingProviderKeyError`` is raised.
+
+    Every other model is unchanged: an ``api_key`` that is not None is passed
+    as given, and litellm resolves the key otherwise.
+    """
+    provider = _openai_like_provider(model)
+    if provider is None:
+        return {"api_key": api_key} if api_key is not None else {}
+    if api_key is not None and api_key.strip():
+        return {"api_key": api_key}
+    env_var = OPENAI_LIKE_PROVIDER_KEY_ENVS[provider]
+    env_key = litellm.get_secret_str(env_var)
+    if env_key is not None and env_key.strip():
+        return {"api_key": env_key}
+    raise MissingProviderKeyError(model, provider, env_var)
 
 
 # Every effort level any provider accepts. "none" is the off switch, the rest

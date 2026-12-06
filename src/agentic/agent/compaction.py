@@ -20,7 +20,7 @@ from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from agentic.agent.cache import add_cache_breakpoints
 from agentic.agent.model_registry import resolve_context_window
 from agentic.agent.normalization import normalize_messages
-from agentic.llm.routing import _quiet_litellm
+from agentic.llm.routing import _quiet_litellm, api_key_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -982,8 +982,6 @@ def compact_messages(
         "num_retries": _COMPACTION_NUM_RETRIES,
         "timeout": _COMPACTION_TIMEOUT_SECONDS,
     }
-    if api_key is not None:
-        call_kwargs["api_key"] = api_key
     if tools:
         call_kwargs["tools"] = request_tools
         call_kwargs["tool_choice"] = "none"
@@ -991,7 +989,7 @@ def compact_messages(
         call_kwargs.update(reasoning_kwargs)
 
     try:
-        response = litellm.completion(**call_kwargs)
+        response = litellm.completion(**call_kwargs, **api_key_kwargs(model, api_key))
         choice = response.choices[0]
         content = choice.message.content
         finish_reason = getattr(choice, "finish_reason", None)
