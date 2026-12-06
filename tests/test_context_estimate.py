@@ -320,8 +320,9 @@ class TestUsageAnchor:
 
     def test_follows_the_byte_guard_rewriting_the_sent_prefix(self):
         # The guard replaced an image that was sent. The history still lines
-        # up with the request, so the reported count stays in force, less what
-        # the replaced image was estimated at, plus the placeholder.
+        # up with the request, so the reported count stays in force, less the
+        # least the replaced image can have cost (the documented floor), plus
+        # the placeholder.
         old_image = {
             "role": "user",
             "content": [_block(_data_url(_png(800, 600), filler=600_000))],
@@ -339,7 +340,7 @@ class TestUsageAnchor:
         assert placeholder != old_image
         expected = (
             9_000
-            - estimate_token_count([old_image])
+            - compaction.IMAGE_TOKEN_FLOOR
             + estimate_token_count([placeholder])
             + 40
             + estimate_token_count(_DELTA)
@@ -389,8 +390,8 @@ class TestUsageAnchor:
     def test_adjustment_never_takes_off_more_than_the_provider_counted(self):
         # The heuristic prices ten page images at 29,000 tokens; the provider
         # reported 4,000 for the whole request. Replacing nine of them must
-        # not drive the count below zero: the amount taken off is scaled to
-        # the share of the reported count the heuristic gives those messages.
+        # not drive the count below zero. The amount taken off is the smaller
+        # of that share of the reported count and the floor per image.
         images = [
             {
                 "role": "user",
@@ -410,7 +411,10 @@ class TestUsageAnchor:
         was = estimate_token_count(images[:9])
         assert was > 4_000
         now = estimate_token_count(guarded[2:11])
-        expected = 4_000 - was * 4_000 // estimate_token_count(sent) + now + 40
+        scaled = was * 4_000 // estimate_token_count(sent)
+        floor = 9 * compaction.IMAGE_TOKEN_FLOOR
+        assert floor < scaled
+        expected = 4_000 - floor + now + 40
         counted = anchored_token_count(guarded, anchor, _MODEL)
         assert counted == expected
         assert 40 < counted < 4_040
@@ -480,3 +484,44 @@ class TestUsageAnchor:
         assert isinstance(anchor, UsageAnchor)
         with pytest.raises(AttributeError):
             anchor.prompt_tokens = 1  # type: ignore[misc]
+
+
+class TestReplacedImageNeverUndercounts:
+    def test_a_replaced_image_priced_below_its_estimate_does_not_undercount(self):
+        # A large page the provider downscaled: estimated at 2,901 tokens,
+        # charged 765. The adjustment must not subtract the estimate, or the
+        # count falls below what was sent.
+        page = {
+            "role": "user",
+            "content": [_block(_data_url(_png(1240, 1754), filler=300_000))],
+        }
+        text = {"role": "user", "content": "word " * 100_000 + "end"}
+        sent = _SENT + [text, {"role": "assistant", "content": "x"}, page]
+        charged_for_page = 765
+        prompt = 40 + estimate_token_count([text]) + charged_for_page
+        anchor = usage_anchor(
+            sent, {"prompt_tokens": prompt, "completion_tokens": 40}, _MODEL
+        )
+        newest = {"role": "user", "content": "and now?"}
+        history = sent + [_REPLY, newest]
+        guarded = compaction.limit_inline_image_bytes(
+            history, 200_000, task_message=_SENT[1]
+        )
+        assert guarded is not history
+        assert estimate_token_count([page]) > 2_000
+        placeholder_tokens = estimate_token_count([guarded[len(sent) - 1]])
+        true_now = (
+            prompt
+            - charged_for_page
+            + placeholder_tokens
+            + 40
+            + estimate_token_count([newest])
+        )
+        assert anchored_token_count(guarded, anchor, _MODEL) >= true_now
+
+
+def test_image_placeholder_is_true_for_both_removal_reasons():
+    # Images are removed for their bytes and for their count.
+    text = compaction.IMAGE_REMOVED_PLACEHOLDER
+    assert "size limit" not in text
+    assert "limits" in text

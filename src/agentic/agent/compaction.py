@@ -505,12 +505,34 @@ class UsageAnchor:
             sent_tokens = estimate(list(self.messages))
             if sent_tokens > self.prompt_tokens:
                 was_tokens = was_tokens * self.prompt_tokens // sent_tokens
+            # Never take off more for the old messages than the least the
+            # provider can have charged for them: their text as estimated,
+            # plus the documented floor for each image. The estimate of an
+            # image can be far above its price (a large page the provider
+            # downscales), and an undercount is the unsafe direction for a
+            # context guard; the next call re-anchors.
+            was_tokens = min(
+                was_tokens,
+                estimate(_without_images(was)) + IMAGE_TOKEN_FLOOR * image_count(was),
+            )
             total += estimate(now) - was_tokens
         if self.completion_tokens is not None:
             total += self.completion_tokens
         else:
             total += estimate([reply])
         return total + estimate(list(messages[n + 1 :]))
+
+
+def _without_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``messages`` with every image block dropped."""
+    return [
+        (
+            {**m, "content": [i for i in m["content"] if not _is_image_block(i)]}
+            if isinstance(m.get("content"), list)
+            else m
+        )
+        for m in messages
+    ]
 
 
 def usage_anchor(
@@ -592,7 +614,9 @@ DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
 # process with ``AGENT_MAX_IMAGES_PER_REQUEST``; 0 or less means no cap.
 DEFAULT_MAX_IMAGES_PER_REQUEST = 0
 
-IMAGE_REMOVED_PLACEHOLDER = "[image removed to keep the request within the size limit]"
+IMAGE_REMOVED_PLACEHOLDER = (
+    "[image removed to keep the request within the provider's limits]"
+)
 
 
 def _env_int(name: str, default: int) -> int:
