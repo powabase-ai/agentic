@@ -32,10 +32,17 @@ _TOO_MANY_IMAGES_PATTERNS = ["many-image requests"]
 # fewer images (``is_request_too_large``, ``is_too_many_images``) and, if the
 # provider still refuses, falls through to the recovery for a prompt that is
 # too long.
+#
+# "exceeds the model's context window" is Lyceum's refusal of a prompt over
+# the window: HTTP 400, error type ``bad_request_error`` (the type of every
+# bad parameter there), no ``error.code``, so only the message tells it apart:
+# "This conversation (1,056,001 tokens) exceeds the model's context window
+# (1,000,000 tokens). ..." (measured 2026-12-06).
 _PROMPT_TOO_LONG_PATTERNS = [
     "prompt is too long",
     "context_length_exceeded",
     "maximum context length",
+    "exceeds the model's context window",
     "413",
     "too many tokens",
     *_REQUEST_TOO_LARGE_PATTERNS,

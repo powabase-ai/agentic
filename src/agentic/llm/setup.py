@@ -107,8 +107,12 @@ if _missing:
 BERGET_PROVIDER = "berget"
 BERGET_API_BASE_DEFAULT = "https://api.berget.ai/v1"
 
+# Lyceum (https://lyceum.technology): registered the same way, see below.
+LYCEUM_PROVIDER = "lyceum"
+LYCEUM_API_BASE_DEFAULT = "https://api.lyceum.technology/openai/v1"
+
 # Providers this module adds to litellm's openai_like registry.
-OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset({BERGET_PROVIDER})
+OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset({BERGET_PROVIDER, LYCEUM_PROVIDER})
 
 # Berget bills in EUR per 1M tokens; Powabase accounts in USD. Converted at a
 # fixed 1 EUR = 1.17 USD (December 2026); update with the prices.
@@ -175,8 +179,10 @@ BERGET_MODELS: dict[str, dict] = {
 BERGET_MODEL_IDS: tuple[str, ...] = tuple(BERGET_MODELS)
 
 
-def _register_berget_provider() -> bool:
-    """Add `berget` to litellm's openai_like provider registry unless it's
+def _register_openai_like_provider(
+    provider: str, base_url: str, api_key_env: str, api_base_env: str
+) -> bool:
+    """Add ``provider`` to litellm's openai_like provider registry unless it's
     already there. False (with a warning) when this litellm has no registry
     in the expected place."""
     try:
@@ -187,24 +193,45 @@ def _register_berget_provider() -> bool:
 
         JSONProviderRegistry.load()  # no-op once litellm has loaded it
         providers = JSONProviderRegistry._providers
-        if BERGET_PROVIDER not in providers:
-            providers[BERGET_PROVIDER] = SimpleProviderConfig(
-                BERGET_PROVIDER,
+        if provider not in providers:
+            providers[provider] = SimpleProviderConfig(
+                provider,
                 {
-                    "base_url": BERGET_API_BASE_DEFAULT,
-                    "api_key_env": "BERGET_API_KEY",
-                    "api_base_env": "BERGET_API_BASE",
+                    "base_url": base_url,
+                    "api_key_env": api_key_env,
+                    "api_base_env": api_base_env,
                 },
             )
     except Exception:
         logger.warning(
-            "berget_provider_not_registered: litellm's openai_like provider "
+            "%s_provider_not_registered: litellm's openai_like provider "
             "registry is not where this version of agentic expects it; "
-            "berget/ models will not resolve",
+            "%s/ models will not resolve",
+            provider,
+            provider,
             exc_info=True,
         )
         return False
     return True
+
+
+def _register_models(models: dict[str, dict]) -> None:
+    """Register the entries litellm's model map doesn't have yet. Deep-copied
+    so the map never shares an object with ``models`` or with another
+    entry."""
+    missing = {
+        model: copy.deepcopy(entry)
+        for model, entry in models.items()
+        if model not in litellm.model_cost
+    }
+    if missing:
+        litellm.register_model(missing)
+
+
+def _register_berget_provider() -> bool:
+    return _register_openai_like_provider(
+        BERGET_PROVIDER, BERGET_API_BASE_DEFAULT, "BERGET_API_KEY", "BERGET_API_BASE"
+    )
 
 
 # False when litellm's openai_like registry could not take the provider;
@@ -212,12 +239,140 @@ def _register_berget_provider() -> bool:
 BERGET_PROVIDER_REGISTERED: bool = _register_berget_provider()
 
 if BERGET_PROVIDER_REGISTERED:
-    # Deep-copied so litellm's model map never shares an object with
-    # BERGET_MODELS or with another entry.
-    _missing_berget = {
-        model: copy.deepcopy(entry)
-        for model, entry in BERGET_MODELS.items()
-        if model not in litellm.model_cost
-    }
-    if _missing_berget:
-        litellm.register_model(_missing_berget)
+    _register_models(BERGET_MODELS)
+
+
+# ===== Lyceum: a second OpenAI-compatible provider litellm doesn't know =====
+#
+# Lyceum (https://lyceum.technology) serves open-weight models behind an
+# OpenAI-compatible API. Registered like Berget above, with the same guards:
+# `lyceum/<model>` ids call LYCEUM_API_BASE_DEFAULT with
+#   LYCEUM_API_KEY   (required to call; an explicit api_key= wins)
+#   LYCEUM_API_BASE  (optional; defaults to LYCEUM_API_BASE_DEFAULT)
+# tests/llm/test_lyceum.py pins the behaviour.
+#
+# Two things differ from Berget:
+#
+# - The models differ from each other in what they take: GLM-5.3 is text only
+#   (an image part is rejected with HTTP 400), and Kimi K3.1 Pro rejects two
+#   of the seven reasoning_effort values.
+# - litellm's main branch already has the provider and, in its live cost map,
+#   entries for these models; the pinned litellm (1.103.2) has neither. A
+#   process whose import-time download of the live map succeeds therefore
+#   starts with litellm's entries, which the guard leaves in place. They are
+#   copied from Lyceum's model list, not measured: they have no
+#   reasoning_effort levels and state a larger context window than the API
+#   enforces. So the keys measured against the API here (_LYCEUM_MEASURED_KEYS:
+#   the context window, the reasoning_effort levels and image input) are
+#   written over whichever entry is in the map. Once the pinned litellm ships
+#   the provider and its entries carry these values, this section can be
+#   deleted.
+
+# The reasoning_effort values Lyceum accepts (verified live 2026-12-06). Both
+# GLM models take all seven.
+LYCEUM_REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
+# Kimi K3.1 Pro on Lyceum answers `minimal` and `xhigh` with HTTP 400.
+# Declaring only the levels it takes makes routing.normalize_reasoning_effort
+# send the nearest one instead: minimal -> low, xhigh -> max.
+LYCEUM_KIMI_REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "low",
+    "medium",
+    "high",
+    "max",
+)
+
+# Lyceum's model list gives a context length of 1048576 for every model, but
+# the API refuses a prompt over 1000000 tokens: a 1056001-token prompt to
+# GLM-5.3 Flash got HTTP 400 "This conversation (1,056,001 tokens) exceeds
+# the model's context window (1,000,000 tokens)" (measured 2026-12-06). Only
+# GLM-5.3 Flash was measured; the other two are registered at the same
+# 1000000 rather than at the larger listed value.
+_LYCEUM_CONTEXT_WINDOW = 1_000_000
+
+_LYCEUM_CHAT_MODEL = {
+    "litellm_provider": LYCEUM_PROVIDER,
+    "mode": "chat",
+    "max_input_tokens": _LYCEUM_CONTEXT_WINDOW,
+    # The API accepts a larger max_tokens; 65536 is what the model list states.
+    "max_output_tokens": 65_536,
+    "max_tokens": 65_536,
+    "supports_function_calling": True,
+    "supports_tool_choice": True,
+    "supports_vision": True,
+    "supports_reasoning": True,
+    "reasoning_effort_levels": LYCEUM_REASONING_EFFORT_LEVELS,
+}
+
+# Lyceum's model ids keep Lyceum's own (lowercase) form. Prices are Lyceum's
+# list prices, which are in USD per 1M tokens (input / cached input / output).
+LYCEUM_MODELS: dict[str, dict] = {
+    # Kimi K3.1 Pro: USD 2.00 in / 0.20 cached in / 10.00 out.
+    "lyceum/moonshotai/kimi-k3.1-pro": {
+        **_LYCEUM_CHAT_MODEL,
+        "reasoning_effort_levels": LYCEUM_KIMI_REASONING_EFFORT_LEVELS,
+        "input_cost_per_token": 2.00e-6,
+        "cache_read_input_token_cost": 0.20e-6,
+        "output_cost_per_token": 10.00e-6,
+    },
+    # GLM-5.3: USD 1.40 in / 0.26 cached in / 4.40 out. Text only.
+    "lyceum/z-ai/glm-5.3": {
+        **_LYCEUM_CHAT_MODEL,
+        "supports_vision": False,
+        "input_cost_per_token": 1.40e-6,
+        "cache_read_input_token_cost": 0.26e-6,
+        "output_cost_per_token": 4.40e-6,
+    },
+    # GLM-5.3 Flash: USD 0.20 in / 0.05 cached in / 0.50 out.
+    "lyceum/z-ai/glm-5.3-flash": {
+        **_LYCEUM_CHAT_MODEL,
+        "input_cost_per_token": 0.20e-6,
+        "cache_read_input_token_cost": 0.05e-6,
+        "output_cost_per_token": 0.50e-6,
+    },
+}
+
+LYCEUM_MODEL_IDS: tuple[str, ...] = tuple(LYCEUM_MODELS)
+
+
+def _register_lyceum_provider() -> bool:
+    return _register_openai_like_provider(
+        LYCEUM_PROVIDER, LYCEUM_API_BASE_DEFAULT, "LYCEUM_API_KEY", "LYCEUM_API_BASE"
+    )
+
+
+# False when litellm's openai_like registry could not take the provider;
+# lyceum/ ids are then not callable and agentic adds nothing to litellm's
+# model map for them.
+LYCEUM_PROVIDER_REGISTERED: bool = _register_lyceum_provider()
+
+# The keys of a LYCEUM_MODELS entry that were measured against the API. They
+# hold whichever entry is in litellm's model map. supports_vision is among
+# them so that GLM-5.3, which answers an image part with HTTP 400, is never
+# reported as taking images, whatever an entry of litellm's says; Kimi K3.1
+# Pro and GLM-5.3 Flash take them (all three measured 2026-12-06).
+_LYCEUM_MEASURED_KEYS = (
+    "max_input_tokens",
+    "reasoning_effort_levels",
+    "supports_vision",
+)
+
+if LYCEUM_PROVIDER_REGISTERED:
+    _register_models(LYCEUM_MODELS)
+    # register_model merges into an existing entry: every other key of an
+    # entry litellm already has (prices, other capabilities) is left as it is.
+    litellm.register_model(
+        {
+            model: {key: entry[key] for key in _LYCEUM_MEASURED_KEYS}
+            for model, entry in LYCEUM_MODELS.items()
+        }
+    )
