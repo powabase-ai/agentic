@@ -1468,16 +1468,21 @@ class TestTaskSurvivesTruncation:
         assert not _has_question_verbatim(result)
 
     def test_question_in_the_retained_tail_is_not_clipped(self):
-        long_question = "Please compare these two contracts. " + "detail " * 400
+        # The question is ~1,760 tokens against a 2,000 target, next to a 10k
+        # assistant message: an even cap over both would clip the question to
+        # ~1,000 tokens. Pinned, it stays whole and the other message gives way.
+        long_question = "Please compare these two contracts. " + "detail " * 1000
         task = {"role": "user", "content": long_question}
         messages = [
             {"role": "system", "content": "sys"},
             task,
             {"role": "assistant", "content": "x" * 40_000},
         ]
+        assert estimate_token_count([task]) > 1_000
         result = truncate_messages(messages, 2_000, task_message=task)
         assert estimate_token_count(result) <= 2_000
         assert task in result
+        assert len(result[-1]["content"]) < 1_000
 
     def test_task_after_retained_messages_is_fitted_around_in_place(self):
         # The request is the newest message and an older tool exchange is
@@ -1562,10 +1567,10 @@ class TestTaskSurvivesCompaction:
 
 
 class TestInlineImageByteBudget:
-    """The provider refuses a request over its size limit (Anthropic: ~32 MB),
-    whatever its token count. Images are the only thing that gets that large,
-    so the oldest inline images are replaced with a short placeholder until the
-    request is under the byte budget."""
+    """The provider refuses a request over its size limit, whatever its token
+    count. Images are the only thing that gets that large, so the oldest
+    inline images are replaced with a short placeholder until the request is
+    under the byte budget."""
 
     def test_under_budget_returns_the_same_list(self):
         messages = _image_run()
@@ -1687,7 +1692,7 @@ class TestInlineImageByteBudget:
             compaction.max_inline_image_bytes()
             == compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES
         )
-        # Well under the ~32 MB request limit, leaving room for everything else.
+        # Under the 30 MB and larger request limits, with room for the rest.
         assert 5_000_000 <= compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES <= 25_000_000
         monkeypatch.setenv("AGENT_MAX_INLINE_IMAGE_BYTES", "1000000")
         assert compaction.max_inline_image_bytes() == 1_000_000
@@ -1708,6 +1713,131 @@ class TestInlineImageByteBudget:
         monkeypatch.setenv("AGENT_MAX_INLINE_IMAGE_BYTES", "0")
         messages = _image_run()
         assert compaction.limit_inline_image_bytes(messages) is messages
+
+
+class TestImageCap:
+    """A provider limits how many images one request may carry, and can apply
+    stricter per-image limits above a count. The cap is off by default; when
+    set, the same guard replaces the oldest images until the request is at or
+    under it."""
+
+    @pytest.fixture(autouse=True)
+    def _no_env(self, monkeypatch):
+        monkeypatch.delenv("AGENT_MAX_INLINE_IMAGE_BYTES", raising=False)
+        monkeypatch.delenv("AGENT_MAX_IMAGES_PER_REQUEST", raising=False)
+
+    def test_off_by_default(self):
+        assert compaction.DEFAULT_MAX_IMAGES_PER_REQUEST == 0
+        assert compaction.max_images_per_request() == 0
+        messages = _image_run()
+        assert compaction.image_count(messages) == 20
+        assert compaction.limit_inline_image_bytes(messages) is messages
+
+    def test_removes_oldest_images_first_and_keeps_newest(self):
+        messages = _image_run()
+        result = compaction.limit_inline_image_bytes(messages, max_images=4)
+        assert _image_tags(result) == ["IMG16", "IMG17", "IMG18", "IMG19"]
+        assert compaction.image_count(result) == 4
+        assert len(result) == len(messages)
+        assert {
+            "type": "text",
+            "text": compaction.IMAGE_REMOVED_PLACEHOLDER,
+        } in result[4]["content"]
+        # Text parts and the tool structure are untouched, the input too.
+        assert result[4]["content"][0] == messages[4]["content"][0]
+        assert compaction.image_count(messages) == 20
+
+    def test_at_or_under_the_cap_returns_the_same_list(self):
+        messages = _image_run(n_searches=4)
+        assert compaction.limit_inline_image_bytes(messages, max_images=4) is messages
+        assert compaction.limit_inline_image_bytes(messages, max_images=9) is messages
+
+    def test_env_sets_the_cap(self, monkeypatch):
+        monkeypatch.setenv("AGENT_MAX_IMAGES_PER_REQUEST", "2")
+        assert compaction.max_images_per_request() == 2
+        result = compaction.limit_inline_image_bytes(_image_run())
+        assert _image_tags(result) == ["IMG18", "IMG19"]
+
+    def test_invalid_env_value_means_no_cap(self, monkeypatch, caplog):
+        monkeypatch.setenv("AGENT_MAX_IMAGES_PER_REQUEST", "few")
+        with caplog.at_level(logging.WARNING):
+            assert compaction.max_images_per_request() == 0
+        assert "AGENT_MAX_IMAGES_PER_REQUEST" in caplog.text
+
+    @pytest.mark.parametrize("value", [0, -3])
+    def test_zero_or_negative_means_no_cap(self, value):
+        messages = _image_run()
+        assert (
+            compaction.limit_inline_image_bytes(messages, max_images=value) is messages
+        )
+
+    def test_cap_applies_with_the_byte_budget_turned_off(self):
+        messages = _image_run()
+        result = compaction.limit_inline_image_bytes(messages, 0, max_images=3)
+        assert _image_tags(result) == ["IMG17", "IMG18", "IMG19"]
+
+    def test_the_stricter_of_the_two_limits_decides(self):
+        messages = _image_run()  # 20 images of ~300 KB
+        by_bytes = compaction.limit_inline_image_bytes(
+            messages, 1_000_000, max_images=10
+        )
+        assert _image_tags(by_bytes) == ["IMG17", "IMG18", "IMG19"]
+        by_count = compaction.limit_inline_image_bytes(
+            messages, 10_000_000, max_images=2
+        )
+        assert _image_tags(by_count) == ["IMG18", "IMG19"]
+
+    def test_remote_images_count_and_are_removed(self):
+        # A provider's limit on images per request counts remote images too.
+        def remote(i):
+            return {
+                "type": "image_url",
+                "image_url": {"url": f"https://x.test/{i}.png"},
+            }
+
+        messages = [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [remote(0), remote(1)]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [remote(2)]},
+        ]
+        assert compaction.image_count(messages) == 3
+        result = compaction.limit_inline_image_bytes(messages, max_images=2)
+        assert result[2]["content"] == [
+            {"type": "text", "text": compaction.IMAGE_REMOVED_PLACEHOLDER},
+            remote(1),
+        ]
+        assert result[4] == messages[4]
+
+    def test_never_alters_system_task_or_newest_user_message(self, caplog):
+        task = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                _image_block(1_000, "TASK0"),
+            ],
+        }
+        messages = [
+            {"role": "system", "content": "sys"},
+            task,
+            {"role": "assistant", "content": "let me look"},
+            {"role": "user", "content": [_image_block(1_000, "MID00")]},
+            {"role": "assistant", "content": "and more"},
+            {
+                "role": "user",
+                "content": [_image_block(1_000, "NEW00"), _image_block(1_000, "NEW01")],
+            },
+        ]
+        with caplog.at_level(logging.WARNING):
+            result = compaction.limit_inline_image_bytes(
+                messages, max_images=1, task_message=task
+            )
+        assert _image_tags(result) == ["TASK0", "NEW00", "NEW01"]
+        assert result[1] == task
+        assert result[5] == messages[5]
+        # Still over the cap, and that is said.
+        assert "image_cap_exceeded" in caplog.text
 
 
 class TestCompactionCallResilience:

@@ -18,11 +18,13 @@ import litellm
 
 from agentic.agent.cache import add_cache_breakpoints, sort_tools_for_cache
 from agentic.agent.compaction import (
+    CONTINUATION_NUDGE,
     UsageAnchor,
     compact_messages,
     compaction_output_reserve,
     estimate_token_count,
     get_context_threshold,
+    image_count,
     inline_image_bytes,
     limit_inline_image_bytes,
     prune_messages,
@@ -30,7 +32,12 @@ from agentic.agent.compaction import (
     truncate_messages,
     usage_anchor,
 )
-from agentic.agent.errors import classify_error, classify_finish_reason
+from agentic.agent.errors import (
+    classify_error,
+    classify_finish_reason,
+    is_request_too_large,
+    is_too_many_images,
+)
 from agentic.agent.loop_state import LoopState
 from agentic.agent.message import drop_reasoning_replay_fields, reasoning_replay_fields
 from agentic.agent.normalization import normalize_messages
@@ -142,6 +149,12 @@ def _emit_hook_executions(context, result) -> None:
         )
 
 
+# The image count above which the Claude API applies its stricter per-image
+# dimension limit to every image of a request; at or under it the limit does
+# not apply (https://platform.claude.com/docs/en/build-with-claude/vision).
+# After a refusal that names that limit the loop caps a request's images here.
+_MANY_IMAGE_THRESHOLD = 20
+
 # Lead text of the user message that carries a tool result's images (see
 # `_build_tool_message`). Such a message is the loop's, not the user's request.
 _RETRIEVED_IMAGES_TEXT = "Here are the retrieved images from the knowledge base search:"
@@ -157,25 +170,45 @@ def _is_retrieved_images_message(message: dict[str, Any]) -> bool:
     )
 
 
+def _is_compaction_message(messages: list[Any], i: int) -> bool:
+    """Whether ``messages[i]`` is one of the two user messages a compaction
+    leaves behind: the continuation nudge, or the summary right before it
+    (see ``compact_messages``). Neither carries a marker, so they are told by
+    the nudge's text and by position."""
+
+    def is_nudge(j: int) -> bool:
+        return (
+            j < len(messages)
+            and isinstance(messages[j], dict)
+            and messages[j].get("role") == "user"
+            and messages[j].get("content") == CONTINUATION_NUDGE
+        )
+
+    return is_nudge(i) or is_nudge(i + 1)
+
+
 def _run_request(input: str | list[dict[str, Any]]) -> dict[str, Any] | None:
     """The user message that started this run: the request every compaction
     and truncation must carry through verbatim.
 
     For a string input it is the message ``_build_messages`` makes of it. For
     a list input (a caller chaining one run's messages into the next) it is
-    the last user message of that list that the loop did not write itself —
-    not a message carrying a tool result's images and not an injected
-    continuation nudge. Session history is never the run's request.
+    the last user message of that list that the loop did not write itself:
+    not a message carrying a tool result's images, not an injected message,
+    and not the summary or the continuation nudge of an earlier compaction.
+    Session history is never the run's request.
     """
     if isinstance(input, str):
         return {"role": "user", "content": input}
     if isinstance(input, list):
-        for message in reversed(input):
+        for i in range(len(input) - 1, -1, -1):
+            message = input[i]
             if (
                 isinstance(message, dict)
                 and message.get("role") == "user"
                 and not message.get("_injected")
                 and not _is_retrieved_images_message(message)
+                and not _is_compaction_message(input, i)
             ):
                 return message
     return None
@@ -318,16 +351,24 @@ def _without_blocks_after_edit(
 
 
 def _within_image_budget(
-    messages: list[dict[str, Any]], task_message: dict[str, Any] | None
+    messages: list[dict[str, Any]],
+    task_message: dict[str, Any] | None,
+    max_bytes: int | None = None,
+    max_images: int | None = None,
 ) -> list[dict[str, Any]]:
-    """``messages`` with the oldest inline images replaced until the request
-    fits the inline image byte budget (see ``limit_inline_image_bytes``).
+    """``messages`` with the oldest images replaced until the request fits the
+    inline image byte budget and the image cap (see
+    ``limit_inline_image_bytes``). ``max_bytes`` and ``max_images`` are the
+    run's own tighter limits, set after a provider refused a request; None
+    means the configured ones.
 
     Replacing an image rewrites an earlier message, so thinking blocks after
     it would be rejected on replay; they are dropped the way pruning drops
     them. The same list object comes back when nothing had to change.
     """
-    limited = limit_inline_image_bytes(messages, task_message=task_message)
+    limited = limit_inline_image_bytes(
+        messages, max_bytes, task_message=task_message, max_images=max_images
+    )
     if limited is messages:
         return messages
     return _without_blocks_after_edit(messages, limited)
@@ -337,16 +378,15 @@ def _context_tokens(
     messages: list[dict[str, Any]], anchor: UsageAnchor | None, model: str
 ) -> int:
     """The context size a threshold decision uses: anchored to the provider's
-    last reported usage when ``messages`` extends the request it was reported
-    for, the heuristic estimate otherwise (see
-    ``compaction.anchored_token_count``, which this mirrors through this
-    module's ``estimate_token_count``)."""
-    unsent = anchor.unsent(messages, model) if anchor is not None else None
-    if unsent is None:
-        return estimate_token_count(messages)
-    return (
-        anchor.prompt_tokens + anchor.completion_tokens + estimate_token_count(unsent)
+    last reported usage when ``anchor`` describes ``messages``, the heuristic
+    estimate otherwise (see ``compaction.anchored_token_count``, which this
+    mirrors through this module's ``estimate_token_count``)."""
+    counted = (
+        anchor.token_count(messages, model, estimate_token_count)
+        if anchor is not None
+        else None
     )
+    return estimate_token_count(messages) if counted is None else counted
 
 
 def _without_thinking_blocks(messages: Any) -> list[dict[str, Any]]:
@@ -698,10 +738,18 @@ class Agent:
             thinking_backstop_used = False
             # The last request a call was sent and the usage reported for it.
             # Threshold decisions count that request as the provider priced it
-            # and estimate only what was appended since; anything that
-            # rewrites history (compaction, truncation, pruning, the image
-            # byte guard) or a model switch voids it — see `UsageAnchor`.
+            # and estimate only what was appended since. A message rewritten
+            # in place since (pruning, the image guard) is adjusted for by
+            # estimate; a history that no longer lines up with the request
+            # (compaction, truncation) or a model switch voids the anchor.
+            # See `UsageAnchor.token_count`.
             anchor: UsageAnchor | None = None
+            # Tighter image limits for the rest of this run, each set at most
+            # once, after the provider refused a request for its size or for
+            # its image count (see the LLM-call `except`). None: the
+            # configured limits apply.
+            image_byte_budget: int | None = None
+            image_cap: int | None = None
 
             while True:
                 # The "step" as seen by events/output is turn_count + 1
@@ -762,7 +810,9 @@ class Agent:
                 # in this request only — the history keeps them — before the
                 # token check, so a compaction call below is sent the same,
                 # size-limited prefix the real call is.
-                limited = _within_image_budget(normalized, task_message)
+                limited = _within_image_budget(
+                    normalized, task_message, image_byte_budget, image_cap
+                )
                 if limited is not normalized:
                     context.emit_event(
                         {
@@ -770,6 +820,8 @@ class Agent:
                             "step": step,
                             "bytes_before": inline_image_bytes(normalized),
                             "bytes_after": inline_image_bytes(limited),
+                            "images_before": image_count(normalized),
+                            "images_after": image_count(limited),
                         }
                     )
                     normalized = limited
@@ -784,14 +836,14 @@ class Agent:
                     # threshold decision: if it alone gets us under, we never
                     # pay for a compaction call.
                     compact_succeeded = False
+                    before_compact = normalized
                     # Pruning rewrites old tool results, so thinking blocks
                     # after the first rewrite would be rejected on replay.
                     pruned = _without_blocks_after_edit(
                         normalized, prune_messages(normalized)
                     )
-                    # Anchored too: pruning that rewrote a sent tool result
-                    # voids the anchor (the heuristic decides), pruning that
-                    # changed nothing leaves the reported usage in force.
+                    # Anchored too: the reported usage stays in force, less
+                    # the estimate of what pruning took out of the request.
                     if _context_tokens(pruned, anchor, state.current_model) > threshold:
                         if state.compact_failure_count < 3:
                             # Compact the UN-pruned list: compact_messages
@@ -851,6 +903,14 @@ class Agent:
                     # `succeeded` distinguishes a real compaction from the
                     # cases where this event fires anyway: breaker tripped,
                     # compaction failed, or pruning alone got us under.
+                    # `tokens_before` is the value the decision used and
+                    # `tokens_after` the same count of what will be sent. They
+                    # share a scale after pruning, but not after a compaction:
+                    # a compacted history has never been sent, so it has only
+                    # the heuristic, while `tokens_before` may be the
+                    # provider's count. `estimate_before` and `estimate_after`
+                    # are the heuristic on both sides, comparable in every
+                    # case.
                     context.emit_event(
                         {
                             "type": "proactive_compact",
@@ -859,6 +919,8 @@ class Agent:
                             "tokens_after": _context_tokens(
                                 normalized, anchor, state.current_model
                             ),
+                            "estimate_before": estimate_token_count(before_compact),
+                            "estimate_after": estimate_token_count(normalized),
                             "succeeded": compact_succeeded,
                         }
                     )
@@ -993,6 +1055,71 @@ class Agent:
                         state = self._fall_back(state, fallback_model, step, context)
                         continue
 
+                    # Recovery: send fewer images when the provider refuses
+                    # the request for its size in bytes or for the number of
+                    # images in it. Neither is a token problem: an inline
+                    # image is large in bytes and cheap in tokens, so the
+                    # compaction below would upload the refused payload again
+                    # and the truncation after it would shed nothing. The
+                    # request is retried with a tighter limit instead, which
+                    # then holds for the rest of the run: half the image bytes
+                    # that were sent, or an image count at the provider's
+                    # threshold, the oldest images going first. Each limit is
+                    # tightened at most once per run, and only when that
+                    # really takes an image out of this request, so this
+                    # branch runs at most twice and cannot loop; a second
+                    # refusal falls through to the paths below.
+                    if error_type == "prompt_too_long":
+                        shed_reason = None
+                        tighter_bytes, tighter_cap = image_byte_budget, image_cap
+                        if image_byte_budget is None and is_request_too_large(
+                            llm_error
+                        ):
+                            shed_reason = "request_too_large"
+                            tighter_bytes = inline_image_bytes(normalized) // 2
+                        elif image_cap is None and is_too_many_images(llm_error):
+                            shed_reason = "too_many_images"
+                            sent_images = image_count(normalized)
+                            tighter_cap = (
+                                _MANY_IMAGE_THRESHOLD
+                                if sent_images > _MANY_IMAGE_THRESHOLD
+                                else sent_images // 2
+                            )
+                        # A limit of 0 means "no limit" to the guard, and
+                        # there is nothing to shed then anyway. The guard
+                        # hands back the same list when it removed nothing.
+                        tighter = (
+                            tighter_bytes
+                            if shed_reason == "request_too_large"
+                            else tighter_cap
+                        )
+                        if (
+                            shed_reason
+                            and tighter
+                            and _within_image_budget(
+                                normalized, task_message, tighter_bytes, tighter_cap
+                            )
+                            is not normalized
+                        ):
+                            image_byte_budget, image_cap = tighter_bytes, tighter_cap
+                            context.emit_event(
+                                {
+                                    "type": "image_limit_tightened",
+                                    "step": step,
+                                    "reason": shed_reason,
+                                    "max_bytes": image_byte_budget,
+                                    "max_images": image_cap,
+                                }
+                            )
+                            context.emit_event(
+                                {
+                                    "type": "step_reset",
+                                    "step": step,
+                                    "reason": shed_reason,
+                                }
+                            )
+                            continue
+
                     # Recovery: reactive compact on prompt too long
                     if (
                         error_type == "prompt_too_long"
@@ -1014,6 +1141,8 @@ class Agent:
                                     current, prune_messages(current)
                                 ),
                                 task_message,
+                                image_byte_budget,
+                                image_cap,
                             )
                             compacted = compact_messages(
                                 pruned,
@@ -1528,6 +1657,8 @@ class Agent:
                             list(working_messages), available_tool_names
                         ),
                         task_message,
+                        image_byte_budget,
+                        image_cap,
                     ),
                     anchor,
                     state.current_model,
@@ -1547,9 +1678,19 @@ class Agent:
                     # straight out of it (a `tool_calls` that is not a list
                     # gives TypeError). This was the one compaction site
                     # without a guard.
+                    #
+                    # The summarization call is sent the size-limited list,
+                    # like the real call. That list is bound once: on a
+                    # failure `compact_messages` hands its input back, and
+                    # judging progress against the unlimited history would
+                    # read the removed images as work done, clear the breaker
+                    # on a failure and store the placeholders as the history.
+                    limited_working = _within_image_budget(
+                        working_messages, task_message, image_byte_budget, image_cap
+                    )
                     try:
                         compacted = compact_messages(
-                            _within_image_budget(working_messages, task_message),
+                            limited_working,
                             model=self._compaction_model_for(state.current_model),
                             api_key=self.api_key,
                             tools=step_tools,
@@ -1561,13 +1702,13 @@ class Agent:
                         )
                     except Exception:
                         logger.warning("Phase 5 compaction failed", exc_info=True)
-                        compacted = working_messages
+                        compacted = limited_working
                     # Size, not identity: a compaction that returned a
                     # new-but-not-smaller history did no work, and calling that
                     # success resets the breaker that is supposed to stop us
                     # paying for a full-context call on every subsequent step.
                     if estimate_token_count(compacted) < estimate_token_count(
-                        working_messages
+                        limited_working
                     ):
                         working_messages = compacted
                         # Breaker counts CONSECUTIVE failures — clear on success.

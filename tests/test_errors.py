@@ -1,6 +1,11 @@
 import pytest
 
-from agentic.agent.errors import classify_error, classify_finish_reason
+from agentic.agent.errors import (
+    classify_error,
+    classify_finish_reason,
+    is_request_too_large,
+    is_too_many_images,
+)
 
 
 class TestClassifyError:
@@ -29,6 +34,18 @@ class TestClassifyError:
             'allowed number of bytes."}}'
         )
         assert classify_error(error) == "prompt_too_long"
+
+    def test_many_image_refusal_is_recoverable(self):
+        # Refused because an image is over the stricter limit that applies to
+        # a request with many images: sending fewer images clears it.
+        error = Exception(
+            'AnthropicException - {"type":"error","error":{"type":'
+            '"invalid_request_error","message":"image dimensions exceed the '
+            'limit for many-image requests: 2000 pixels"}}'
+        )
+        assert classify_error(error) == "prompt_too_long"
+        assert is_too_many_images(error)
+        assert not is_request_too_large(error)
 
     def test_max_output_tokens(self):
         error = Exception("max_tokens")
@@ -70,3 +87,46 @@ class TestClassifyTimeout:
             llm_provider="openai",
         )
         assert classify_error(error) == "unrecoverable"
+
+
+class TestRequestTooLarge:
+    """A request refused for its size in bytes is told apart from one that is
+    over the context window: the loop answers it by sending fewer images."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            'AnthropicException - {"type":"error","error":{"type":'
+            '"request_too_large","message":"Request exceeds the maximum '
+            'allowed number of bytes."}}',
+            "413 Request Entity Too Large",
+            "Payload Too Large",
+            "HTTP 413: Content Too Large",
+            "Request too large",
+        ],
+    )
+    def test_size_refusals(self, message):
+        assert is_request_too_large(Exception(message))
+        assert classify_error(Exception(message)) == "prompt_too_long"
+
+    def test_status_code_413(self):
+        error = type("E", (Exception,), {"status_code": 413})("refused")
+        assert is_request_too_large(error)
+        assert classify_error(error) == "prompt_too_long"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "prompt is too long: 204130 tokens > 200000 maximum",
+            "context_length_exceeded",
+            "This model's maximum context length is 128000 tokens",
+            "Internal server error",
+        ],
+    )
+    def test_other_errors_are_not_size_refusals(self, message):
+        assert not is_request_too_large(Exception(message))
+        assert not is_too_many_images(Exception(message))
+
+    def test_none(self):
+        assert not is_request_too_large(None)
+        assert not is_too_many_images(None)

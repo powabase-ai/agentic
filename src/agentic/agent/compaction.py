@@ -9,6 +9,7 @@ import math
 import os
 import re
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -177,14 +178,21 @@ def _extract_summary(text: str | None) -> str:
 # that fit. The byte size of inline images matters for a different limit, the
 # provider's maximum request size; ``limit_inline_image_bytes`` enforces that.
 #
-# This is a provider-agnostic approximation and only has to hold until the
-# image has been sent once: after that the loop counts it as the provider
-# reported it (see ``anchored_token_count``).
+# This is a provider-agnostic approximation. Once an image has been sent the
+# loop counts it as the provider reported it (see ``anchored_token_count``),
+# for as long as the history still lines up with that request. The
+# approximation decides again for the whole history after a compaction, a
+# truncation that dropped messages or a model switch, and when the provider
+# reports no usage, until the next call reports usage; and it prices the
+# difference when a sent image is replaced by the size guard.
 #
 # Pixels per token in the area formula (Anthropic's published figure).
 IMAGE_PIXELS_PER_TOKEN = 750
-# Floor: the least a provider charges for any image (OpenAI's low-detail base
-# charge). Keeps a thumbnail from counting as a handful of tokens.
+# Floor: the flat charge of OpenAI's low-detail mode on its tile-based models.
+# It is not the least any provider charges: the area formula above gives less
+# for a small image (14 tokens for 100 x 100), and a provider that bills by
+# area charges that. The floor errs high on purpose, so that a history of
+# thumbnails is not counted as next to nothing.
 IMAGE_TOKEN_FLOOR = 85
 # Ceiling: the most one image costs at default settings on current
 # high-resolution Claude models (2576 px on the long edge, ~3.75 MP); larger
@@ -411,53 +419,116 @@ def _request_view(message: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _request_slot(message: dict[str, Any]) -> tuple[Any, ...]:
+    """A message's place in a request: everything the provider sees of it but
+    its content. Two requests whose messages agree on this, one by one, differ
+    only by content rewritten in place."""
+    return (
+        message.get("role"),
+        message.get("tool_calls"),
+        message.get("tool_call_id"),
+        message.get("name"),
+    )
+
+
 @dataclass(frozen=True)
 class UsageAnchor:
     """A request a model call was sent, and what the provider reported for it.
 
     ``prompt_tokens`` is what the provider counted for ``messages`` (plus the
-    tool schemas, which the heuristic never sees), and ``completion_tokens``
-    what it counted for the reply now appended to the history. Both are exact
-    for the provider at hand, images included, whatever its pricing.
+    tool schemas, which the heuristic never sees). ``completion_tokens`` is
+    what it counted for the reply now appended to the history, or None when it
+    reported no completion count; the reply is then estimated like any other
+    message. Both are exact for the provider at hand, images included,
+    whatever its pricing.
     """
 
     messages: tuple[dict[str, Any], ...]
     prompt_tokens: int
-    completion_tokens: int
+    completion_tokens: int | None
     model: str
 
-    def unsent(
-        self, messages: list[dict[str, Any]], model: str
-    ) -> list[dict[str, Any]] | None:
-        """The messages appended after the anchored request and its reply, or
-        None when ``messages`` does not extend that request unchanged.
+    def token_count(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        estimate: Callable[[list[dict[str, Any]]], int] | None = None,
+    ) -> int | None:
+        """Context size of ``messages`` counted from this anchor, or None when
+        the anchor does not describe them.
 
-        Anything that rewrote history since — compaction, truncation, pruning,
-        the inline-image byte guard replacing an image that was sent — changes
-        the prefix and so voids the anchor, as does a different ``model``
-        (another tokenizer, another price for images).
+        The anchor describes ``messages`` while they are the anchored request,
+        then its reply, then whatever was appended since, on the same
+        ``model``. The request counts as the provider reported it, the reply
+        too (estimated when no completion count was reported), and the
+        appended messages are estimated with ``estimate`` (default
+        ``estimate_token_count``).
+
+        The request need not be unchanged. The loop sends a list it derives
+        from the stored history on every step, so a message can differ from
+        the one that was sent: pruning replaced an old tool result, the image
+        guard replaced an image, or the reverse, the request went out pruned
+        and the history still holds the full result. As long as every message
+        keeps its place (same role, tool calls and tool-call id, only the
+        content differs) the reported count is adjusted by the estimated
+        difference: minus what the rewritten messages were estimated at when
+        sent, plus what they are estimated at now. When the estimate of the
+        whole request is above what the provider reported for it, the amount
+        taken off is scaled down in proportion, so the adjustment never
+        removes more than the provider counted for those messages.
+
+        None, and the caller falls back to the plain estimate, when the model
+        differs (another tokenizer, another price for images), when no reply
+        follows the request, or when the messages no longer line up with the
+        request one for one, as after compaction or a truncation that dropped
+        messages.
         """
+        estimate = estimate or estimate_token_count
         n = len(self.messages)
         if model != self.model or len(messages) <= n:
             return None
-        if messages[n].get("role") != "assistant":
+        reply = messages[n]
+        if reply.get("role") != "assistant":
             return None
-        for sent, now in zip(self.messages, messages[:n], strict=True):
-            if sent is not now and _request_view(sent) != _request_view(now):
+        was: list[dict[str, Any]] = []
+        now: list[dict[str, Any]] = []
+        for sent, current in zip(self.messages, messages[:n], strict=True):
+            if sent is current or _request_view(sent) == _request_view(current):
+                continue
+            if _request_slot(sent) != _request_slot(current):
                 return None
-        return list(messages[n + 1 :])
+            was.append(sent)
+            now.append(current)
+        total = self.prompt_tokens
+        if was:
+            was_tokens = estimate(was)
+            sent_tokens = estimate(list(self.messages))
+            if sent_tokens > self.prompt_tokens:
+                was_tokens = was_tokens * self.prompt_tokens // sent_tokens
+            total += estimate(now) - was_tokens
+        if self.completion_tokens is not None:
+            total += self.completion_tokens
+        else:
+            total += estimate([reply])
+        return total + estimate(list(messages[n + 1 :]))
 
 
 def usage_anchor(
     messages: list[dict[str, Any]], usage: dict[str, Any] | None, model: str
 ) -> UsageAnchor | None:
     """An anchor for the request ``messages`` sent to ``model``, from the
-    usage the provider reported for it; None when it reported none."""
+    usage the provider reported for it; None when it reported none.
+
+    A usage without a positive ``completion_tokens`` still anchors the
+    request: the reply is then estimated (see ``UsageAnchor``).
+    """
     prompt = int((usage or {}).get("prompt_tokens") or 0)
     if prompt <= 0:
         return None
     completion = int((usage or {}).get("completion_tokens") or 0)
-    return UsageAnchor(tuple(messages), prompt, max(completion, 0), model)
+    return UsageAnchor(
+        tuple(messages), prompt, completion if completion > 0 else None, model
+    )
 
 
 def anchored_token_count(
@@ -465,19 +536,17 @@ def anchored_token_count(
 ) -> int:
     """Context size of ``messages``, anchored to the provider's last report.
 
-    When ``messages`` extends the request ``anchor`` describes, everything
-    already sent is counted as the provider priced it (``prompt_tokens`` plus
-    the reply's ``completion_tokens``) and only the messages appended since are
-    estimated with ``estimate_token_count``. Otherwise (no anchor, no usage
-    reported, a different model, rewritten history) it is
-    ``estimate_token_count(messages)``.
+    When ``anchor`` describes ``messages`` (see ``UsageAnchor.token_count``),
+    everything already sent is counted as the provider priced it
+    (``prompt_tokens`` plus the reply's ``completion_tokens``), adjusted by
+    the estimated difference for any message rewritten in place since, and
+    only the messages appended since are estimated with
+    ``estimate_token_count``. Otherwise (no anchor, no usage reported, a
+    different model, a history that no longer lines up with the request, as
+    after compaction) it is ``estimate_token_count(messages)``.
     """
-    unsent = anchor.unsent(messages, model) if anchor is not None else None
-    if unsent is None:
-        return estimate_token_count(messages)
-    return (
-        anchor.prompt_tokens + anchor.completion_tokens + estimate_token_count(unsent)
-    )
+    counted = anchor.token_count(messages, model) if anchor is not None else None
+    return estimate_token_count(messages) if counted is None else counted
 
 
 def _task_index(
@@ -502,36 +571,57 @@ def _task_index(
 
 
 # Byte budget for inline (data URL) images in one request. Providers refuse a
-# request over their size limit whatever its token count (Anthropic: ~32 MB,
-# ``request_too_large``); inline images are what gets a request there, so they
-# get their own budget, set well under that limit to leave room for the rest of
-# the request. Overridable per process with ``AGENT_MAX_INLINE_IMAGE_BYTES``;
-# 0 or less turns the guard off.
+# request over their size limit whatever its token count, and the limit
+# differs by provider and platform: the Claude API documents 128 MB for its
+# Messages endpoint, 30 to 32 MB on most cloud platforms and 20 MB on Amazon
+# Bedrock, each answered with a 413 ``request_too_large``
+# (https://platform.claude.com/docs/en/api/overview). Inline images are what
+# gets a request there, so they get their own budget. The default leaves room
+# for the rest of the request under a 30 MB limit; it does not under a 20 MB
+# one, where a lower setting is the right choice and the loop's retry after a
+# refusal (``Agent``: half the image bytes, once) is the fallback.
+# Overridable per process with ``AGENT_MAX_INLINE_IMAGE_BYTES``; 0 or less
+# turns the guard off.
 DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
+
+# Cap on the number of images in one request, off by default. Providers limit
+# the images a request may carry, and some apply stricter per-image limits
+# above a count (the Claude API: 100 or 600 images per request depending on
+# the model, and a lower per-image dimension limit in a request of more than
+# 20: https://platform.claude.com/docs/en/build-with-claude/vision). Set per
+# process with ``AGENT_MAX_IMAGES_PER_REQUEST``; 0 or less means no cap.
+DEFAULT_MAX_IMAGES_PER_REQUEST = 0
 
 IMAGE_REMOVED_PLACEHOLDER = "[image removed to keep the request within the size limit]"
 
 
-def max_inline_image_bytes() -> int:
-    """The inline image byte budget: ``AGENT_MAX_INLINE_IMAGE_BYTES`` or the
-    default.
+def _env_int(name: str, default: int) -> int:
+    """An integer setting read from the environment.
 
     Read per call, not at import, so ``monkeypatch.setenv`` works in tests
     (same as ``AGENT_LLM_TIMEOUT_SECONDS``). A value that is not an integer is
     logged and ignored, so a bad setting cannot fail every run.
     """
-    raw = os.getenv("AGENT_MAX_INLINE_IMAGE_BYTES")
+    raw = os.getenv(name)
     if raw is None:
-        return DEFAULT_MAX_INLINE_IMAGE_BYTES
+        return default
     try:
         return int(raw.strip())
     except ValueError:
-        logger.warning(
-            "Invalid AGENT_MAX_INLINE_IMAGE_BYTES=%r (not an integer); using %d",
-            raw,
-            DEFAULT_MAX_INLINE_IMAGE_BYTES,
-        )
-        return DEFAULT_MAX_INLINE_IMAGE_BYTES
+        logger.warning("Invalid %s=%r (not an integer); using %d", name, raw, default)
+        return default
+
+
+def max_inline_image_bytes() -> int:
+    """The inline image byte budget: ``AGENT_MAX_INLINE_IMAGE_BYTES`` or the
+    default. 0 or less means no budget."""
+    return _env_int("AGENT_MAX_INLINE_IMAGE_BYTES", DEFAULT_MAX_INLINE_IMAGE_BYTES)
+
+
+def max_images_per_request() -> int:
+    """The cap on images in one request: ``AGENT_MAX_IMAGES_PER_REQUEST`` or
+    the default, which is no cap. 0 or less means no cap."""
+    return _env_int("AGENT_MAX_IMAGES_PER_REQUEST", DEFAULT_MAX_IMAGES_PER_REQUEST)
 
 
 def _inline_image_len(item: Any) -> int:
@@ -555,34 +645,50 @@ def inline_image_bytes(messages: list[dict[str, Any]]) -> int:
     return sum(_message_inline_image_bytes(m) for m in messages)
 
 
+def image_count(messages: list[dict[str, Any]]) -> int:
+    """Number of image blocks in ``messages``, inline and remote alike: a
+    provider's limit on images per request counts both."""
+    return sum(
+        sum(1 for item in m["content"] if _is_image_block(item))
+        for m in messages
+        if isinstance(m.get("content"), list)
+    )
+
+
 def limit_inline_image_bytes(
     messages: list[dict[str, Any]],
     max_bytes: int | None = None,
     task_message: dict[str, Any] | None = None,
+    max_images: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Replace the oldest inline images with a placeholder until the request's
-    inline image data fits ``max_bytes``.
+    """Replace the oldest images with a placeholder until the request's
+    inline image data fits ``max_bytes`` and its images number at most
+    ``max_images``.
 
-    ``max_bytes`` defaults to ``max_inline_image_bytes()``; 0 or less disables
-    the guard. Each removed image becomes a short text block
-    (``IMAGE_REMOVED_PLACEHOLDER``) in place, so text parts, citations, tool
-    calls and tool results all stay where they were and every tool call stays
-    answered. Remote image URLs cost the request almost nothing and are left
-    alone.
+    ``max_bytes`` defaults to ``max_inline_image_bytes()`` and ``max_images``
+    to ``max_images_per_request()``; 0 or less disables that limit. Each
+    removed image becomes a short text block (``IMAGE_REMOVED_PLACEHOLDER``)
+    in place, so text parts, citations, tool calls and tool results all stay
+    where they were and every tool call stays answered.
+
+    The byte budget counts and removes inline (data URL) images only: a remote
+    image URL costs the request almost nothing. The image cap counts every
+    image block, and removes remote ones too, because a provider's limit on
+    images per request counts both.
 
     Never touched: system messages, the run's request (``task_message``, see
     ``_task_index``) and the newest user message, which holds the images the
-    model has just retrieved. If those alone exceed the budget the result is
+    model has just retrieved. If those alone exceed a limit the result is
     still over it; that is logged, and the request goes out as is.
 
     The input is not mutated. When nothing has to change, the same list object
     is returned.
     """
     budget = max_inline_image_bytes() if max_bytes is None else max_bytes
-    if budget <= 0:
-        return messages
-    total = inline_image_bytes(messages)
-    if total <= budget:
+    cap = max_images_per_request() if max_images is None else max_images
+    total = inline_image_bytes(messages) if budget > 0 else 0
+    count = image_count(messages) if cap > 0 else 0
+    if total <= max(budget, 0) and count <= max(cap, 0):
         return messages
 
     protected = {i for i, m in enumerate(messages) if m.get("role") == "system"}
@@ -596,28 +702,42 @@ def limit_inline_image_bytes(
     result = list(messages)
     changed = False
     for i, msg in enumerate(messages):
-        if total <= budget:
+        if total <= max(budget, 0) and count <= max(cap, 0):
             break
-        if i in protected or not _message_inline_image_bytes(msg):
+        if i in protected or not isinstance(msg.get("content"), list):
             continue
         content: list[Any] = []
+        replaced = False
         for item in msg["content"]:
             size = _inline_image_len(item)
-            if size and total > budget:
+            over_bytes = bool(size) and total > max(budget, 0)
+            over_count = _is_image_block(item) and count > max(cap, 0)
+            if over_bytes or over_count:
                 content.append({"type": "text", "text": IMAGE_REMOVED_PLACEHOLDER})
-                total -= size
+                total -= size if budget > 0 else 0
+                count -= 1 if cap > 0 else 0
+                replaced = True
             else:
                 content.append(item)
-        result[i] = {**msg, "content": content}
-        changed = True
+        if replaced:
+            result[i] = {**msg, "content": content}
+            changed = True
 
-    if total > budget:
+    if total > max(budget, 0):
         logger.warning(
             "inline_image_budget_exceeded bytes=%d budget=%d: the remaining "
             "images are in protected messages (system, the run's request, the "
             "newest user message)",
             total,
             budget,
+        )
+    if count > max(cap, 0):
+        logger.warning(
+            "image_cap_exceeded images=%d cap=%d: the remaining images are in "
+            "protected messages (system, the run's request, the newest user "
+            "message)",
+            count,
+            cap,
         )
     return result if changed else messages
 

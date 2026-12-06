@@ -318,7 +318,10 @@ class TestUsageAnchor:
             estimate_token_count(truncated)
         )
 
-    def test_dropped_when_the_byte_guard_rewrites_the_sent_prefix(self):
+    def test_follows_the_byte_guard_rewriting_the_sent_prefix(self):
+        # The guard replaced an image that was sent. The history still lines
+        # up with the request, so the reported count stays in force, less what
+        # the replaced image was estimated at, plus the placeholder.
         old_image = {
             "role": "user",
             "content": [_block(_data_url(_png(800, 600), filler=600_000))],
@@ -332,13 +335,134 @@ class TestUsageAnchor:
             history, 500_000, task_message=_SENT[1]
         )
         assert guarded is not history  # the old image was replaced
-        assert anchored_token_count(guarded, anchor, _MODEL) == (
-            estimate_token_count(guarded)
+        placeholder = guarded[3]
+        assert placeholder != old_image
+        expected = (
+            9_000
+            - estimate_token_count([old_image])
+            + estimate_token_count([placeholder])
+            + 40
+            + estimate_token_count(_DELTA)
         )
-        # Unchanged by the guard, the same history stays anchored.
+        assert anchored_token_count(guarded, anchor, _MODEL) == expected
+        assert expected < 9_040 + estimate_token_count(_DELTA)
+        # Unchanged by the guard, the same history stays anchored as it was.
         assert anchored_token_count(history, anchor, _MODEL) == (
             9_040 + estimate_token_count(_DELTA)
         )
+
+    def test_follows_pruning_in_both_directions(self):
+        result = {"role": "tool", "tool_call_id": "c0", "content": "clause " * 2_000}
+        call = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c0",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": "{}"},
+                }
+            ],
+        }
+        full = _SENT + [call, result]
+        pruned = compaction.prune_messages(full, keep_last_n_turns=0)
+        assert pruned[3]["content"] != result["content"]
+        saved = estimate_token_count([result]) - estimate_token_count([pruned[3]])
+        assert saved > 3_000
+
+        # Sent in full, pruned now: the count drops by what pruning took out.
+        sent_full = usage_anchor(
+            full, {"prompt_tokens": 60_000, "completion_tokens": 40}, _MODEL
+        )
+        assert anchored_token_count(pruned + [_REPLY], sent_full, _MODEL) == (
+            60_040 - saved
+        )
+        # Sent pruned, and the history still holds the full result: the count
+        # rises by what is back in the request.
+        sent_pruned = usage_anchor(
+            pruned, {"prompt_tokens": 56_000, "completion_tokens": 40}, _MODEL
+        )
+        assert anchored_token_count(full + [_REPLY], sent_pruned, _MODEL) == (
+            56_040 + saved
+        )
+
+    def test_adjustment_never_takes_off_more_than_the_provider_counted(self):
+        # The heuristic prices ten page images at 29,000 tokens; the provider
+        # reported 4,000 for the whole request. Replacing nine of them must
+        # not drive the count below zero: the amount taken off is scaled to
+        # the share of the reported count the heuristic gives those messages.
+        images = [
+            {
+                "role": "user",
+                "content": [_block(_data_url(_png(1240, 1754), filler=300_000 + i))],
+            }
+            for i in range(10)
+        ]
+        sent = _SENT + images
+        anchor = usage_anchor(
+            sent, {"prompt_tokens": 4_000, "completion_tokens": 40}, _MODEL
+        )
+        history = sent + [_REPLY]
+        guarded = compaction.limit_inline_image_bytes(
+            history, 400_000, task_message=_SENT[1]
+        )
+        assert sum(m is not g for m, g in zip(history, guarded, strict=True)) == 9
+        was = estimate_token_count(images[:9])
+        assert was > 4_000
+        now = estimate_token_count(guarded[2:11])
+        expected = 4_000 - was * 4_000 // estimate_token_count(sent) + now + 40
+        counted = anchored_token_count(guarded, anchor, _MODEL)
+        assert counted == expected
+        assert 40 < counted < 4_040
+
+    def test_dropped_when_a_message_changes_its_place(self):
+        # Same length, but a different message sits where one was sent: this
+        # is another conversation, not a rewrite in place.
+        sent = _SENT + [
+            {"role": "assistant", "content": "looking"},
+            {"role": "user", "content": "go on"},
+        ]
+        anchor = usage_anchor(
+            sent, {"prompt_tokens": 9_000, "completion_tokens": 40}, _MODEL
+        )
+        shifted = [
+            sent[0],
+            sent[1],
+            {"role": "tool", "tool_call_id": "c9", "content": "result"},
+            sent[3],
+            _REPLY,
+        ]
+        assert anchored_token_count(shifted, anchor, _MODEL) == (
+            estimate_token_count(shifted)
+        )
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            {"prompt_tokens": 52_000},
+            {"prompt_tokens": 52_000, "completion_tokens": None},
+            {"prompt_tokens": 52_000, "completion_tokens": 0},
+        ],
+    )
+    def test_missing_completion_tokens_estimates_the_reply(self, usage):
+        # A provider that reports the prompt but not the completion: the reply
+        # is in the history and costs tokens, so it is estimated, not counted
+        # as nothing.
+        anchor = usage_anchor(_SENT, usage, _MODEL)
+        assert anchor is not None
+        assert anchor.completion_tokens is None
+        reply = {"role": "assistant", "content": "y" * 4_000}
+        history = _SENT + [reply] + _DELTA
+        assert estimate_token_count([reply]) == 1_000
+        assert anchored_token_count(history, anchor, _MODEL) == (
+            52_000 + 1_000 + estimate_token_count(_DELTA)
+        )
+
+    def test_token_count_uses_the_estimator_it_is_given(self):
+        anchor = _anchor()
+        history = _SENT + [_REPLY] + _DELTA
+        assert anchor.token_count(history, _MODEL, lambda messages: 7) == 52_047
+        assert anchor.token_count(history, "openai/gpt-4o") is None
 
     def test_dropped_when_the_reply_is_missing(self):
         history = _SENT + _DELTA  # no assistant message where the reply goes
