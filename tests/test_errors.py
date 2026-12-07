@@ -25,6 +25,64 @@ class TestClassifyError:
         error = Exception("Error code: 413")
         assert classify_error(error) == "prompt_too_long"
 
+    def test_context_overflow_stated_as_exceeding_the_context_window(self):
+        # Lyceum's wording, as litellm raises it. The error carries no code
+        # and the type of every other bad request, and its token counts must
+        # not be read as a status code.
+        error = Exception(
+            "litellm.BadRequestError: LyceumException - Error code: 400 - "
+            "{'error': {'message': \"This conversation (1,500,503 tokens) "
+            "exceeds the model's context window (1,000,000 tokens). Please "
+            "reduce the conversation length or switch to a model with a "
+            "larger context window.\", 'type': 'bad_request_error', "
+            "'param': None}}"
+        )
+        assert classify_error(error) == "prompt_too_long"
+        assert not is_request_too_large(error)
+
+    def test_context_overflow_with_an_escaped_apostrophe(self):
+        # The text is the repr of the response body: once the message also
+        # holds a double quote, repr writes the apostrophe as \'.
+        body = {
+            "error": {
+                "message": (
+                    "This conversation (1,056,001 tokens) exceeds the model's "
+                    'context window (1,000,000 tokens). Try "compact".'
+                ),
+                "type": "bad_request_error",
+                "param": None,
+            }
+        }
+        error = Exception(f"LyceumException - Error code: 400 - {body!r}")
+        assert "model\\'s" in str(error)
+        assert classify_error(error) == "prompt_too_long"
+
+    def test_context_overflow_with_a_typographic_apostrophe(self):
+        error = Exception(
+            "This conversation (1,056,001 tokens) exceeds the model\u2019s "
+            "context window (1,000,000 tokens)."
+        )
+        assert classify_error(error) == "prompt_too_long"
+
+    def test_a_missing_provider_key_is_unrecoverable(self):
+        from agentic.llm import MissingProviderKeyError
+
+        error = MissingProviderKeyError(
+            "lyceum/z-ai/glm-5.3-flash", "lyceum", "LYCEUM_API_KEY"
+        )
+        assert classify_error(error) == "unrecoverable"
+
+    def test_a_missing_provider_key_is_unrecoverable_by_its_type(self):
+        """By type, whatever the model id in its message: one with "500" in
+        it would otherwise read as a server error and start a fallback."""
+        from agentic.llm import MissingProviderKeyError
+
+        error = MissingProviderKeyError(
+            "lyceum/vendor/model-500b", "lyceum", "LYCEUM_API_KEY"
+        )
+        assert classify_error(Exception(str(error))) == "model_error"
+        assert classify_error(error) == "unrecoverable"
+
     def test_request_too_large_from_provider_error_type(self):
         # A request over the provider's byte limit is a context problem the
         # reactive path can shrink, not an unrecoverable error.

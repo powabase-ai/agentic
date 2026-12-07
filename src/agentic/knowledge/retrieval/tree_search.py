@@ -14,7 +14,11 @@ import re
 from dataclasses import dataclass
 
 from agentic.knowledge.model_config import PAGEINDEX_RETRIEVAL_MODEL
-from agentic.llm.routing import maybe_route_through_responses, reasoning_call_kwargs
+from agentic.llm.routing import (
+    api_key_kwargs,
+    maybe_route_through_responses,
+    reasoning_call_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +282,7 @@ If all documents seem relevant, include all of them. If none seem relevant, retu
                 drop_params=True,
                 num_retries=3,
                 **reasoning_kwargs,
+                **api_key_kwargs(routed_model, None),
             )
 
             response_text = response.choices[0].message.content or ""
@@ -376,6 +381,7 @@ Return the most relevant node IDs as a JSON array:"""
                 drop_params=True,
                 num_retries=3,
                 **reasoning_kwargs,
+                **api_key_kwargs(routed_model, None),
             )
             response_text = response.choices[0].message.content or ""
         except Exception as e:

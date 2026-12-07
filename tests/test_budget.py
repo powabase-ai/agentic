@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import litellm
+
 from agentic import Agent
 from agentic.agent.tools import BuiltinTool
 from agentic.execution.context import ExecutionContext, TokenBudget
@@ -124,9 +126,35 @@ class TestBudgetEnforcement:
         agent = Agent(model="gpt-4o-mini", system_prompt="test")
         agent.run("Do stuff", context=ctx, tools={"noop": tool})
 
-        # Second call should have tools=None
+        # The second call is the last step: the model may not call a tool.
+        # OpenAI takes tool_choice="none", so the tools stay, forbidden.
+        second_call = mock_litellm.completion.call_args_list[1]
+        assert second_call.kwargs["tool_choice"] == "none"
+
+    @patch("agentic.agent.agent.litellm")
+    def test_budget_exceeded_withholds_tools_where_tool_choice_none_is_unsupported(
+        self, mock_litellm
+    ):
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.side_effect = [
+            _mock_tool_call_response(total_tokens=1000),
+            _mock_completion_response("Budget exhausted.", total_tokens=50),
+        ]
+        ctx = ExecutionContext(execution_id="test", budget=TokenBudget(max_tokens=1000))
+        tool = BuiltinTool(
+            name="noop",
+            description="Does nothing",
+            input_schema={"type": "object"},
+            handler=lambda a, c: "ok",
+        )
+
+        Agent(model="ollama/llama3", system_prompt="test").run(
+            "Do stuff", context=ctx, tools={"noop": tool}
+        )
+
         second_call = mock_litellm.completion.call_args_list[1]
         assert second_call.kwargs.get("tools") is None
+        assert "tool_choice" not in second_call.kwargs
 
     @patch("agentic.agent.agent.litellm")
     def test_no_budget_no_enforcement(self, mock_litellm):

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -45,9 +46,60 @@ from litellm.router_utils.reasoning_effort_capability import (
 )
 from litellm.utils import get_optional_params
 
-from agentic.llm.setup import OPENAI_LIKE_PROVIDERS
+from agentic.llm.setup import OPENAI_LIKE_PROVIDER_KEY_ENVS, OPENAI_LIKE_PROVIDERS
 
 logger = logging.getLogger(__name__)
+
+
+class MissingProviderKeyError(ValueError):
+    """A call to a model of a provider agentic adds to litellm's openai_like
+    registry (Berget, Lyceum) had no key: no ``api_key`` was passed and the
+    provider's env var is unset or blank. Raised before anything is sent.
+
+    The message names the env var and the model, never a key."""
+
+    def __init__(self, model: str, provider: str, env_var: str) -> None:
+        self.model = model
+        self.provider = provider
+        self.env_var = env_var
+        super().__init__(
+            f"{env_var} is not set and no api_key was passed; "
+            f"not calling {model} without a {provider} key"
+        )
+
+
+def _openai_like_provider(model: str) -> str | None:
+    """The provider of ``model`` when it is one agentic adds to litellm's
+    openai_like registry, else None. By prefix, as litellm resolves these."""
+    provider = model.split("/", 1)[0] if "/" in model else None
+    return provider if provider in OPENAI_LIKE_PROVIDERS else None
+
+
+def api_key_kwargs(model: str, api_key: str | None) -> dict:
+    """The ``api_key`` argument for a litellm call to ``model``: spread it
+    into every ``litellm.completion`` / ``acompletion`` call.
+
+    For a provider in ``OPENAI_LIKE_PROVIDERS`` the key is never left to
+    litellm, which falls back to ``OPENAI_API_KEY`` (or ``litellm.api_key`` /
+    ``litellm.openai_key``) when the provider's own key is missing and would
+    send that key to the third-party endpoint. The explicit ``api_key`` is
+    used, else the provider's env var (``BERGET_API_KEY``,
+    ``LYCEUM_API_KEY``), read the way litellm reads it; a blank value counts
+    as missing. With neither, ``MissingProviderKeyError`` is raised.
+
+    Every other model is unchanged: an ``api_key`` that is not None is passed
+    as given, and litellm resolves the key otherwise.
+    """
+    provider = _openai_like_provider(model)
+    if provider is None:
+        return {"api_key": api_key} if api_key is not None else {}
+    if api_key is not None and api_key.strip():
+        return {"api_key": api_key}
+    env_var = OPENAI_LIKE_PROVIDER_KEY_ENVS[provider]
+    env_key = litellm.get_secret_str(env_var)
+    if env_key is not None and env_key.strip():
+        return {"api_key": env_key}
+    raise MissingProviderKeyError(model, provider, env_var)
 
 
 # Every effort level any provider accepts. "none" is the off switch, the rest
@@ -207,7 +259,9 @@ def normalize_reasoning_effort(reasoning_effort: str | None, model: str) -> str 
       nothing there means its (stronger) default.
     - A value outside every provider's vocabulary is dropped: sending no
       effort is accepted everywhere.
-    - With no capability data for the model, the value passes through.
+    - With no capability data for the model, the value passes through,
+      except on a provider in ``OPENAI_LIKE_PROVIDERS`` (Berget, Lyceum),
+      where only a model whose entry declares its levels gets an effort.
     """
     if reasoning_effort is None:
         return None
@@ -222,6 +276,17 @@ def normalize_reasoning_effort(reasoning_effort: str | None, model: str) -> str 
         return None
     capability = _reasoning_capability(model)
     if capability is None or capability.efforts is None:
+        if _openai_like_provider(model) is not None:
+            # agentic declares the levels of every Berget and Lyceum model it
+            # registers. Another id of these providers (litellm's live cost
+            # map lists more Lyceum models) has none, and litellm's checks
+            # don't apply to an openai_like provider, so an effort would go
+            # out unchecked: send none, which the provider accepts.
+            logger.debug(
+                "reasoning_effort_adjusted",
+                extra={"model": model, "requested_effort": effort, "sent_effort": None},
+            )
+            return None
         return effort
     supported = capability.efforts
     if effort in supported:
@@ -413,7 +478,7 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
                                   "allowed_openai_params" for a reasoning
                                   model on a provider in
                                   agentic.llm.setup.OPENAI_LIKE_PROVIDERS
-                                  (Berget)
+                                  (Berget, Lyceum)
 
     The Responses-path packing is required because litellm 1.83.14 silently
     drops top-level `reasoning_effort` when the call routes through the
@@ -465,6 +530,83 @@ def _is_openai_like_reasoning_model(model: str) -> bool:
             return litellm.supports_reasoning(model=model) is True
     except Exception:
         return False
+
+
+# Providers that take ``tool_choice="none"`` with the tools still in the
+# request, so the agent loop's last step can keep its tools and forbid their
+# use instead of withholding them. litellm passes the value through to the
+# OpenAI-compatible APIs (OpenAI, Azure, OpenRouter, and the providers agentic
+# adds to its openai_like registry: Berget and Lyceum), and maps it to
+# Anthropic's ``{"type": "none"}``, Gemini's function-calling mode ``NONE``
+# and Mistral's ``"none"``. Not listed, so their last step keeps withholding
+# the tools: Bedrock (litellm refuses ``tool_choice="none"`` there unless
+# params are dropped), Ollama (litellm drops the tools instead) and every
+# provider whose handling has not been checked.
+_TOOL_CHOICE_NONE_PROVIDERS = frozenset(
+    {"anthropic", "openai", "azure", "openrouter", "gemini", "mistral"}
+)
+
+
+def accepts_tool_choice_none(model: str) -> bool:
+    """Whether a request to ``model`` may carry its tools with
+    ``tool_choice="none"`` (see ``_TOOL_CHOICE_NONE_PROVIDERS``). Gemini on
+    Vertex AI counts, as litellm maps it the way it maps Gemini; other Vertex
+    AI models do not. False when litellm cannot resolve the model."""
+    try:
+        with _quiet_litellm():
+            _, provider, _, _ = litellm.get_llm_provider(
+                model.replace("/responses/", "/", 1)
+            )
+    except Exception:
+        return False
+    if provider == "vertex_ai":
+        return "gemini" in model.lower()
+    return provider in _TOOL_CHOICE_NONE_PROVIDERS or provider in OPENAI_LIKE_PROVIDERS
+
+
+# An o-series model name (o1, o3-mini, o4-mini, o3-pro, ...).
+_O_SERIES = re.compile(r"o\d+(?:[-_.]|\Z)")
+
+
+def supports_parallel_tool_calls(model: str) -> bool:
+    """Whether a request to ``model`` may carry ``parallel_tool_calls``.
+
+    True when litellm lists the parameter for the model
+    (``litellm.get_supported_openai_params``), and for Berget and Lyceum,
+    two of the providers agentic adds to litellm's openai_like registry,
+    which litellm lists nothing for and to which it passes the parameter
+    through as given. Those two were measured to accept it; other
+    JSON-registered openai-compatible providers litellm lists nothing for
+    get False, the safe side (the parameter is then left out). False
+    otherwise, and when litellm cannot resolve the model: litellm refuses an
+    unsupported parameter before sending anything (``UnsupportedParamsError``:
+    the OpenAI o-series, Ollama, Cohere).
+
+    False for an Azure deployment named for an o-series model
+    (``azure/o3-mini``, ``azure/responses/o3``): litellm lists the parameter
+    for every Azure model, but the o-series does not take it on OpenAI, and
+    Azure serves the same models (not measured on Azure).
+
+    Listed but not honoured: litellm drops the parameter for Gemini (also on
+    Vertex AI) and Bedrock, so there ``False`` has no effect.
+
+    ``model`` is the model a request is sent under: for an OpenAI reasoning
+    model, the routed ``openai/responses/<model>`` form. False for anything
+    but a non-empty string."""
+    if not isinstance(model, str) or not model:
+        return False
+    if _openai_like_provider(model) is not None:
+        return True
+    if model.startswith("azure/"):
+        name = model.removeprefix("azure/").removeprefix("responses/")
+        if _O_SERIES.match(name):
+            return False
+    try:
+        with _quiet_litellm():
+            supported = litellm.get_supported_openai_params(model=model)
+    except Exception:
+        return False
+    return bool(supported) and "parallel_tool_calls" in supported
 
 
 def loop_reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:

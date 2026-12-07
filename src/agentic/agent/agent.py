@@ -28,6 +28,7 @@ from agentic.agent.compaction import (
     inline_image_bytes,
     limit_inline_image_bytes,
     prune_messages,
+    request_image_byte_budget,
     thinking_budget,
     truncate_messages,
     usage_anchor,
@@ -47,12 +48,16 @@ from agentic.agent.tools import ToolDefinition
 from agentic.execution.context import ExecutionContext
 from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
+from agentic.llm.answer_markup import StreamingAnswerFilter, clean_final_answer
 from agentic.llm.reasoning_extractor import extract_reasoning_artifact
 from agentic.llm.routing import (
+    accepts_tool_choice_none,
+    api_key_kwargs,
     loop_reasoning_call_kwargs,
     maybe_route_through_responses,
     reasoning_call_kwargs,
     sampling_call_kwargs,
+    supports_parallel_tool_calls,
 )
 
 logger = logging.getLogger(__name__)
@@ -350,22 +355,71 @@ def _without_blocks_after_edit(
     ]
 
 
+def _report_answer_withheld(
+    context: ExecutionContext, model: str, step: int, content_chars: int
+) -> None:
+    """Log (without the text) and emit ``final_answer_withheld``: the final
+    answer held tool-call markup, so the run completes without content."""
+    logger.warning(
+        "final_answer_withheld",
+        extra={
+            "model": model,
+            "step": step,
+            "reason": "tool_call_markup",
+            "content_chars": content_chars,
+        },
+    )
+    context.emit_event(
+        {
+            "type": "final_answer_withheld",
+            "step": step,
+            "reason": "tool_call_markup",
+        }
+    )
+
+
+def _final_answer(
+    content: Any, context: ExecutionContext, model: str, step: int
+) -> Any:
+    """``content`` under the final-answer rule (``clean_final_answer``):
+    trailing end-of-turn tokens stripped; None, reported as withheld, when
+    it holds tool-call markup. Anything but a string is returned as it is."""
+    if not isinstance(content, str):
+        return content
+    cleaned = clean_final_answer(content)
+    if cleaned is None:
+        _report_answer_withheld(context, model, step, len(content))
+    return cleaned
+
+
 def _within_image_budget(
     messages: list[dict[str, Any]],
     task_message: dict[str, Any] | None,
     max_bytes: int | None = None,
     max_images: int | None = None,
+    model: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """``messages`` with the oldest images replaced until the request fits the
     inline image byte budget and the image cap (see
     ``limit_inline_image_bytes``). ``max_bytes`` and ``max_images`` are the
     run's own tighter limits, set after a provider refused a request; None
-    means the configured ones.
+    means the configured ones. For a ``model`` whose provider limits the
+    request body (``request_image_byte_budget``), the byte budget is also
+    held within what that limit leaves for images next to the rest of the
+    request, ``tools`` included.
 
     Replacing an image rewrites an earlier message, so thinking blocks after
     it would be rejected on replay; they are dropped the way pruning drops
     them. The same list object comes back when nothing had to change.
     """
+    room = (
+        request_image_byte_budget(model, messages, tools) if model is not None else None
+    )
+    if room is not None:
+        max_bytes = (
+            room if max_bytes is None or max_bytes <= 0 else min(max_bytes, room)
+        )
     limited = limit_inline_image_bytes(
         messages, max_bytes, task_message=task_message, max_images=max_images
     )
@@ -439,6 +493,7 @@ class Agent:
         max_tokens: int | None = None,
         api_key: str | None = None,
         reasoning_effort: str | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> None:
         """
         Initialize an Agent.
@@ -454,7 +509,9 @@ class Agent:
             max_tokens: Maximum tokens to generate. None uses the model default.
             api_key: Optional API key for the model's provider. Passed directly
                      to litellm, overriding env vars. Enables thread-safe
-                     concurrent requests without os.environ mutation.
+                     concurrent requests without os.environ mutation. It is
+                     never sent to another provider: a run with this key does
+                     not fall back to a ``fallback_model`` of another provider.
             reasoning_effort: Optional reasoning effort hint (e.g. "low",
                      "medium", "high") forwarded to reasoning-capable models
                      via litellm. At construction time, this is checked
@@ -464,6 +521,17 @@ class Agent:
                      ``reasoning_effort_dropped`` is emitted. The resolved
                      value is cached per model and lazily populated for
                      fallback models on first use.
+            parallel_tool_calls: Whether the model may call several tools in
+                     one step. Sent as ``parallel_tool_calls`` on every
+                     ReAct step that offers the model tools it may call;
+                     None (the default) sends nothing, which leaves the
+                     provider's default (parallel calls allowed). Not sent,
+                     with a warning ``parallel_tool_calls_not_sent`` logged
+                     once per model: to a model litellm does not list the
+                     parameter for (the OpenAI o-series, also on Azure, Ollama, Cohere; see
+                     ``agentic.llm.routing.supports_parallel_tool_calls``),
+                     and on a run with ``response_format``. litellm drops it
+                     for Gemini and Bedrock, so it has no effect there.
         """
         self.model = model
         self.system_prompt = system_prompt
@@ -471,6 +539,15 @@ class Agent:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.api_key = api_key
+        if parallel_tool_calls is not None and not isinstance(
+            parallel_tool_calls, bool
+        ):
+            raise TypeError(
+                "parallel_tool_calls must be True, False or None, not "
+                f"{type(parallel_tool_calls).__name__}"
+            )
+        self.parallel_tool_calls = parallel_tool_calls
+        self._parallel_tool_calls_logged: set[tuple[str, str]] = set()
         self._requested_effort = reasoning_effort
         self._effort_cache: dict[str, str | None] = {}
         self._effort_cache[model] = self._resolve_effort_for_model(model)
@@ -500,6 +577,38 @@ class Agent:
         if model not in self._effort_cache:
             self._effort_cache[model] = self._resolve_effort_for_model(model)
         return self._effort_cache[model]
+
+    def _parallel_tool_calls_skip_reason(
+        self, routed_model: str, response_format: Any
+    ) -> str | None:
+        """Why this agent's ``parallel_tool_calls`` is not sent on a request
+        to ``routed_model``, or None when it is.
+
+        Not with ``response_format``: litellm implements that on some Claude
+        models as a forced json_tool_call, and the parameter would replace
+        that tool_choice, so the format would no longer be forced. Not to a
+        model litellm does not list it for (``supports_parallel_tool_calls``),
+        which it would refuse before sending anything."""
+        if response_format is not None:
+            return "response_format"
+        if not supports_parallel_tool_calls(routed_model):
+            return "unsupported_by_model"
+        return None
+
+    def _log_parallel_tool_calls_skipped(self, model: str, reason: str) -> None:
+        """Log, once per agent, model and reason, that the setting was not
+        sent."""
+        if (model, reason) in self._parallel_tool_calls_logged:
+            return
+        self._parallel_tool_calls_logged.add((model, reason))
+        logger.warning(
+            "parallel_tool_calls_not_sent",
+            extra={
+                "model": model,
+                "reason": reason,
+                "parallel_tool_calls": self.parallel_tool_calls,
+            },
+        )
 
     def _compaction_model_for(self, model: str) -> str:
         """The model string to send a compaction call under.
@@ -540,6 +649,28 @@ class Agent:
                 ),
             ),
         )
+
+    def _may_fall_back_to(self, fallback_model: str) -> bool:
+        """Whether the run may move onto ``fallback_model``: False when the
+        agent has an explicit ``api_key`` and ``fallback_model`` is another
+        provider's, since that key is for the agent's own model and would be
+        sent to the other provider. Logged when False. A model litellm cannot
+        resolve does not count as another provider."""
+        if self.api_key is None:
+            return True
+        own = _provider_of(self.model.replace("/responses/", "/", 1))
+        other = _provider_of(fallback_model.replace("/responses/", "/", 1))
+        if own is None or other is None or own == other:
+            return True
+        logger.warning(
+            "model_fallback_skipped",
+            extra={
+                "model": self.model,
+                "fallback_model": fallback_model,
+                "reason": "api_key_is_for_another_provider",
+            },
+        )
+        return False
 
     def _fall_back(
         self,
@@ -775,12 +906,17 @@ class Agent:
 
                 is_last_step = step >= max_steps or state.budget_exhausted
 
-                # On the last step, force a text-only response. On the
-                # Anthropic route the tools stay and tool_choice="none" forbids
-                # them: a thinking block's signature binds the tool set, so
+                # On the last step, force a text-only response. Where the
+                # provider accepts it (``accepts_tool_choice_none``), the tools
+                # stay and tool_choice="none" forbids them. On the Anthropic
+                # route a thinking block's signature binds the tool set, so
                 # dropping the tools would invalidate every block the step
-                # replays. Other routes withhold the tools, as not every
-                # provider accepts tool_choice="none". Skipped when
+                # replays. Elsewhere, a model whose history is full of tool
+                # calls and that suddenly has no tools can answer with nothing
+                # (Lyceum returned an empty answer) or with its tool-call
+                # syntax as text (OpenRouter), and keeping the tools keeps the
+                # cached prefix too. Providers not known to accept
+                # tool_choice="none" withhold the tools. Skipped when
                 # response_format is set: LiteLLM implements it on Claude as a
                 # forced json_tool_call, which keeping tools + tool_choice="none"
                 # would override — response_format wins, falling back to
@@ -793,7 +929,7 @@ class Agent:
                     is_last_step
                     and bool(tool_schemas)
                     and response_format is None
-                    and _on_anthropic_route(state.current_model)
+                    and accepts_tool_choice_none(state.current_model)
                 )
                 step_tools = (
                     None if is_last_step and not forbid_tool_use else tool_schemas
@@ -811,7 +947,12 @@ class Agent:
                 # token check, so a compaction call below is sent the same,
                 # size-limited prefix the real call is.
                 limited = _within_image_budget(
-                    normalized, task_message, image_byte_budget, image_cap
+                    normalized,
+                    task_message,
+                    image_byte_budget,
+                    image_cap,
+                    model=state.current_model,
+                    tools=step_tools,
                 )
                 if limited is not normalized:
                     context.emit_event(
@@ -945,8 +1086,6 @@ class Agent:
                         call_kwargs["tool_choice"] = "none"
                 if response_format is not None:
                     call_kwargs["response_format"] = response_format
-                if self.api_key is not None:
-                    call_kwargs["api_key"] = self.api_key
 
                 # Resolve reasoning effort for the current model (cache hit on
                 # repeat use; fallback models trigger lazy precheck — §3.1.1).
@@ -970,16 +1109,31 @@ class Agent:
                         state.current_model, self.temperature, effective_effort
                     )
                 )
+                # Only with tools the model may call: OpenAI refuses the
+                # parameter without tools, and on Anthropic litellm would fold
+                # it into the tool_choice that forbids them.
+                if (
+                    self.parallel_tool_calls is not None
+                    and step_tools
+                    and not forbid_tool_use
+                ):
+                    skipped = self._parallel_tool_calls_skip_reason(
+                        routed_model, response_format
+                    )
+                    if skipped is None:
+                        call_kwargs["parallel_tool_calls"] = self.parallel_tool_calls
+                    else:
+                        self._log_parallel_tool_calls_skipped(routed_model, skipped)
 
                 # Claude caches only up to explicit breakpoints. They go on
                 # copies for this request: `normalized` and state.messages
                 # stay unmarked, or the markers would pile up step by step.
-                # A last step that withholds the agent's tools (every route but
-                # Anthropic's, which keeps them) is skipped: tools open the
-                # cached prefix, so it can match no earlier entry, and the loop
-                # ends after it, so nothing would read what it wrote. The
-                # Anthropic last step sends the same tools, so it is marked and
-                # reads the prefix the earlier steps cached.
+                # A last step that withholds the agent's tools (a provider
+                # that does not accept tool_choice="none") is skipped: tools
+                # open the cached prefix, so it can match no earlier entry, and
+                # the loop ends after it, so nothing would read what it wrote.
+                # The Anthropic last step sends the same tools, so it is marked
+                # and reads the prefix the earlier steps cached.
                 if step_tools or not tool_schemas:
                     cached_messages, cached_tools = add_cache_breakpoints(
                         routed_model, normalized, step_tools
@@ -998,9 +1152,12 @@ class Agent:
                     call_kwargs["stream_options"] = {"include_usage": True}
                 call_kwargs.update(_llm_timeout_kwargs(stream=streaming_enabled))
 
-                # Call LLM
+                # Call LLM. The key goes in here, inside the try: a missing
+                # Berget / Lyceum key fails the step like a provider's 401.
                 try:
-                    response = litellm.completion(**call_kwargs)
+                    response = litellm.completion(
+                        **call_kwargs, **api_key_kwargs(routed_model, self.api_key)
+                    )
                     # What this call was sent, unmarked: the usage it reports
                     # describes exactly this request.
                     sent_messages = normalized
@@ -1036,6 +1193,7 @@ class Agent:
                         error_type == "rate_limit"
                         and fallback_model
                         and state.current_model != fallback_model
+                        and self._may_fall_back_to(fallback_model)
                     ):
                         context.emit_event(
                             {
@@ -1097,7 +1255,12 @@ class Agent:
                             shed_reason
                             and tighter
                             and _within_image_budget(
-                                normalized, task_message, tighter_bytes, tighter_cap
+                                normalized,
+                                task_message,
+                                tighter_bytes,
+                                tighter_cap,
+                                model=state.current_model,
+                                tools=step_tools,
                             )
                             is not normalized
                         ):
@@ -1143,6 +1306,8 @@ class Agent:
                                 task_message,
                                 image_byte_budget,
                                 image_cap,
+                                model=state.current_model,
+                                tools=step_tools,
                             )
                             compacted = compact_messages(
                                 pruned,
@@ -1257,6 +1422,7 @@ class Agent:
                         error_type == "model_error"
                         and fallback_model
                         and state.current_model != fallback_model
+                        and self._may_fall_back_to(fallback_model)
                     ):
                         context.emit_event(
                             {
@@ -1290,12 +1456,19 @@ class Agent:
                         accumulate_stream,
                     )
 
+                    # Content deltas pass through the final-answer rule
+                    # (``clean_final_answer``) as they arrive, so the stream
+                    # never shows a trailing end-of-turn token or tool-call
+                    # markup that the run's answer would not contain.
+                    answer_filter = StreamingAnswerFilter(
+                        lambda d: context.emit_delta_event(
+                            {"type": "content_delta", "delta": d}
+                        )
+                    )
                     try:
                         assistant_msg, finish_reason, usage = accumulate_stream(
                             response,
-                            on_content_delta=lambda d: context.emit_delta_event(
-                                {"type": "content_delta", "delta": d}
-                            ),
+                            on_content_delta=answer_filter.feed,
                             on_reasoning_delta=lambda d, _step=step: (
                                 context.emit_delta_event(
                                     {
@@ -1309,6 +1482,7 @@ class Agent:
                             abort_signal=context.abort_signal,
                             model=state.current_model,
                         )
+                        answer_filter.finish()
                     except AbortedError:
                         # B2 v3: streaming abort produces the same AgentOutput shape
                         # as the existing non-streaming abort path at line 444-456.
@@ -1330,11 +1504,13 @@ class Agent:
                         # M5: emit synthetic terminal events so partial content
                         # is preserved (live FE keeps showing what it had; events
                         # persisted by the route layer once Task 14 lands).
-                        if e.partial_content:
+                        # Under the final-answer rule, as the deltas were.
+                        partial = clean_final_answer(e.partial_content)
+                        if partial:
                             context.emit_event(
                                 {
                                     "type": "chunk",
-                                    "content": e.partial_content,
+                                    "content": partial,
                                 }
                             )
                         if e.partial_reasoning:
@@ -1437,7 +1613,27 @@ class Agent:
                     "role": "assistant",
                     "content": assistant_msg.content,
                 }
-                if has_tool_calls:
+                if has_tool_calls and is_last_step:
+                    # The loop ends here and runs no tool, so the calls are not
+                    # stored: an assistant message with tool calls and no tool
+                    # results after it is refused (HTTP 400) when the next turn
+                    # replays the history. The last step forbids tool use
+                    # (tool_choice "none") or offers no tools; an upstream that
+                    # ignores that still gets here. With no text beside the
+                    # calls the answer is None on both paths (a stream
+                    # assembles "", a plain response has None).
+                    if not assistant_msg.content:
+                        assistant_msg.content = None
+                        msg_dict["content"] = None
+                    logger.warning(
+                        "last_step_tool_calls_dropped",
+                        extra={
+                            "model": state.current_model,
+                            "step": step,
+                            "tool_calls": len(assistant_msg.tool_calls),
+                        },
+                    )
+                elif has_tool_calls:
                     msg_dict["tool_calls"] = [
                         {
                             "id": tc.id,
@@ -1659,6 +1855,8 @@ class Agent:
                         task_message,
                         image_byte_budget,
                         image_cap,
+                        model=state.current_model,
+                        tools=step_tools,
                     ),
                     anchor,
                     state.current_model,
@@ -1686,7 +1884,12 @@ class Agent:
                     # read the removed images as work done, clear the breaker
                     # on a failure and store the placeholders as the history.
                     limited_working = _within_image_budget(
-                        working_messages, task_message, image_byte_budget, image_cap
+                        working_messages,
+                        task_message,
+                        image_byte_budget,
+                        image_cap,
+                        model=state.current_model,
+                        tools=step_tools,
                     )
                     try:
                         compacted = compact_messages(
@@ -1740,8 +1943,18 @@ class Agent:
                     working_messages.append(budget_msg)
                 state = state.next_turn(messages=working_messages)
 
-            # Build final output
-            content = assistant_msg.content
+            # Build final output. The final-answer rule (clean_final_answer):
+            # end-of-turn tokens the answer ends with are stripped; an answer
+            # holding tool-call markup (a tool call the model wrote as text)
+            # is not an answer, and is withheld the way an empty answer comes
+            # back -- the run completes without content -- and logged without
+            # the text. The stored message gets the same content, and a
+            # streamed answer was filtered by the same rule.
+            content = _final_answer(
+                assistant_msg.content, context, state.current_model, step
+            )
+            if content != assistant_msg.content:
+                working_messages[-1] = {**working_messages[-1], "content": content}
 
             # PreResponse hook: allow hooks to inspect/block/modify final output
             if hooks and content:
@@ -1816,7 +2029,10 @@ class Agent:
         """
         Async version of run().
 
-        Execute the agent asynchronously with the given input.
+        Execute the agent asynchronously with the given input. The content
+        follows the final-answer rule (``agentic.llm.clean_final_answer``), as
+        in ``run()``: None, with ``final_answer_withheld`` emitted on the
+        context, when the answer holds tool-call markup.
 
         Args:
             input: The user input. Can be a string or a list of message dicts.
@@ -1853,11 +2069,13 @@ class Agent:
                     if self.max_tokens is not None
                     else {}
                 ),
-                **({"api_key": self.api_key} if self.api_key is not None else {}),
+                **api_key_kwargs(self.model, self.api_key),
             )
 
-            # Extract response content
-            content = response.choices[0].message.content
+            # The response content under the final-answer rule, as in run().
+            content = _final_answer(
+                response.choices[0].message.content, context, self.model, 1
+            )
 
             # Extract usage (including extended token details)
             usage = self._extract_usage(response)
@@ -1902,6 +2120,13 @@ class Agent:
         per-token deltas can be observed via the optional callbacks while the
         assembled message (thinking_blocks + provider-specific fields) still
         feeds ``extract_reasoning_artifact`` at end of stream.
+
+        The answer follows the final-answer rule
+        (``agentic.llm.clean_final_answer``), as in ``run()``: the yielded
+        chunks and ``on_content_delta`` pass through it as they arrive, and
+        the returned and stored content is the cleaned answer. An answer with
+        tool-call markup comes back as None, and ``final_answer_withheld`` is
+        emitted on the context.
         """
         from agentic.llm.streaming import accumulate_stream
 
@@ -1940,16 +2165,22 @@ class Agent:
             }
             if self.max_tokens is not None:
                 call_kwargs["max_tokens"] = self.max_tokens
-            if self.api_key is not None:
-                call_kwargs["api_key"] = self.api_key
             call_kwargs.update(reasoning_call_kwargs(effort, routed_model))
 
-            response = litellm.completion(**call_kwargs)
+            response = litellm.completion(
+                **call_kwargs, **api_key_kwargs(routed_model, self.api_key)
+            )
 
             def _on_content(d: str) -> None:
                 yield_queue.put(d)
                 if on_content_delta is not None:
                     on_content_delta(d)
+
+            # Content deltas pass through the final-answer rule as they
+            # arrive, as in run(): the chunks and on_content_delta never show
+            # a trailing end-of-turn token or tool-call markup that the
+            # returned answer would not contain.
+            answer_filter = StreamingAnswerFilter(_on_content)
 
             def _on_reasoning(d: str) -> None:
                 if on_reasoning_delta is not None:
@@ -1959,11 +2190,12 @@ class Agent:
                 try:
                     msg, _finish_reason, usage = accumulate_stream(
                         response,
-                        on_content_delta=_on_content,
+                        on_content_delta=answer_filter.feed,
                         on_reasoning_delta=_on_reasoning,
                         abort_signal=abort_signal,
                         model=self.model,
                     )
+                    answer_filter.finish()
                     result_holder["msg"] = msg
                     result_holder["usage"] = usage
                 except Exception as worker_exc:
@@ -2021,7 +2253,7 @@ class Agent:
                 requested_effort=effort,
             )
 
-            final_content = assistant_msg.content
+            final_content = _final_answer(assistant_msg.content, context, self.model, 1)
             messages.append({"role": "assistant", "content": final_content})
 
             return AgentOutput(
@@ -2071,6 +2303,12 @@ class Agent:
     ) -> AsyncGenerator[str]:
         """Async stream the agent's response, yielding content chunks.
 
+        The chunks follow the final-answer rule
+        (``agentic.llm.clean_final_answer``), as in ``run()``: a trailing
+        end-of-turn token or tool-call markup is never yielded, and when the
+        answer is withheld ``final_answer_withheld`` is emitted on the
+        context (text before the markup may have been yielded).
+
         Note: astream() does not surface AgentOutput. Use stream() if you need
         the reasoning artifact.
         """
@@ -2092,13 +2330,29 @@ class Agent:
             **_llm_timeout_kwargs(stream=True),
             **sampling_call_kwargs(self.model, self.temperature, None),
             **({"max_tokens": self.max_tokens} if self.max_tokens is not None else {}),
-            **({"api_key": self.api_key} if self.api_key is not None else {}),
+            **api_key_kwargs(self.model, self.api_key),
         )
 
-        # Yield chunks as they arrive
+        # Yield chunks as they arrive, under the final-answer rule (as in
+        # run()): a trailing end-of-turn token or tool-call markup is never
+        # yielded.
+        shown: list[str] = []
+        answer_filter = StreamingAnswerFilter(shown.append)
+        content_chars = 0
         async for chunk in response:
             if chunk.choices and chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+                delta = chunk.choices[0].delta.content
+                content_chars += len(delta)
+                answer_filter.feed(delta)
+                if shown:
+                    text = "".join(shown)
+                    shown.clear()
+                    yield text
+        answer_filter.finish()
+        if shown:
+            yield "".join(shown)
+        if answer_filter.withheld:
+            _report_answer_withheld(context, self.model, 1, content_chars)
 
     def _execute_single_tool(
         self, tc, tools, context, step, tool_rules=None, hooks=None

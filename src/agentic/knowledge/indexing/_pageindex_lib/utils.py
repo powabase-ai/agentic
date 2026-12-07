@@ -163,6 +163,7 @@ async def _llm_completion(
 ) -> tuple[str, str]:
     """Call LLM, return (content, finish_reason). Raises on failure."""
     from agentic.llm.routing import (
+        api_key_kwargs,
         maybe_route_through_responses,
         reasoning_call_kwargs,
     )
@@ -185,6 +186,7 @@ async def _llm_completion(
             timeout=PAGEINDEX_LLM_TIMEOUT,
             metadata={"stage": "tree"},
             **extra,
+            **api_key_kwargs(routed_model, None),
         )
 
     sem = _llm_semaphore_var.get()

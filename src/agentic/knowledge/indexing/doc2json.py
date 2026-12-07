@@ -39,7 +39,7 @@ from agentic.knowledge.model_config import (
     DOC2JSON_USE_IMAGES,
 )
 from agentic.knowledge.models import IndexingConfig
-from agentic.llm.routing import reasoning_call_kwargs
+from agentic.llm.routing import api_key_kwargs, reasoning_call_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +313,7 @@ Analyze the page images below and extract the relevant information."""
                     max_retries=0,
                     timeout=60,
                     **reasoning_call_kwargs(reasoning_effort, model),
+                    **api_key_kwargs(model, None),
                 )
 
                 raw = response.choices[0].message.content.strip()
@@ -690,6 +691,7 @@ Return a JSON object with exactly two keys:
                     max_retries=0,
                     timeout=60,
                     **reasoning_call_kwargs(reasoning_effort, model),
+                    **api_key_kwargs(model, None),
                 )
 
                 raw = response.choices[0].message.content.strip()
@@ -994,6 +996,7 @@ Generate a concise summary that captures the most important information from thi
                 timeout=60,
                 drop_params=True,
                 **reasoning_call_kwargs(reasoning_effort, model),
+                **api_key_kwargs(model, None),
             )
             return response.choices[0].message.content.strip()
         except Exception as e:

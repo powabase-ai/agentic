@@ -470,10 +470,12 @@ def test_claude_on_openrouter_last_step_keeps_tools_with_tool_choice_none():
     assert kwargs["tool_choice"] == "none"
 
 
-def test_other_openrouter_models_last_step_still_withholds_tools():
+def test_other_openrouter_models_last_step_keeps_tools_with_tool_choice_none():
+    """Withheld tools got the model's tool-call syntax back as text from
+    OpenRouter; OpenRouter takes tool_choice="none" for every model."""
     kwargs = _final_step_kwargs(_MODEL)
-    assert "tools" not in kwargs
-    assert "tool_choice" not in kwargs
+    assert [t["function"]["name"] for t in kwargs["tools"]] == ["probe"]
+    assert kwargs["tool_choice"] == "none"
 
 
 def test_claude_on_openrouter_budget_warning_is_a_user_message():

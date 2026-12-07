@@ -94,6 +94,90 @@ class TestModelFallback:
         assert output.steps == 1  # Free recovery
 
 
+class TestFallbackWithAnExplicitKey:
+    """An explicit api_key is for the agent's own model: it is never sent to
+    a fallback model of another provider."""
+
+    def _run(self, mock_litellm, caplog, fallback_model, error):
+        import litellm
+
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.side_effect = [
+            error,
+            _mock_completion_response("Fallback response."),
+        ]
+        agent = Agent(model="openai/gpt-4o", api_key="sk-byok-test-not-real")
+        with caplog.at_level("WARNING", logger="agentic.agent.agent"):
+            return agent.run("hello", fallback_model=fallback_model)
+
+    @staticmethod
+    def _rate_limit():
+        from litellm.exceptions import RateLimitError
+
+        return RateLimitError(
+            message="rate limited", llm_provider="openai", model="gpt-4o"
+        )
+
+    @staticmethod
+    def _server_error():
+        from litellm.exceptions import InternalServerError
+
+        return InternalServerError(
+            message="internal server error 500", llm_provider="openai", model="gpt-4o"
+        )
+
+    @patch("agentic.agent.agent.litellm")
+    def test_no_fallback_to_another_provider_on_a_rate_limit(
+        self, mock_litellm, caplog
+    ):
+        output = self._run(
+            mock_litellm, caplog, "lyceum/z-ai/glm-5.3-flash", self._rate_limit()
+        )
+        assert output.status.value == "failed"
+        assert mock_litellm.completion.call_count == 1
+        records = [
+            r for r in caplog.records if r.getMessage() == "model_fallback_skipped"
+        ]
+        assert len(records) == 1
+        assert records[0].fallback_model == "lyceum/z-ai/glm-5.3-flash"
+        assert "sk-byok" not in caplog.text
+
+    @patch("agentic.agent.agent.litellm")
+    def test_no_fallback_to_another_provider_on_a_server_error(
+        self, mock_litellm, caplog
+    ):
+        output = self._run(
+            mock_litellm, caplog, "anthropic/claude-sonnet-4-5", self._server_error()
+        )
+        assert output.status.value == "failed"
+        assert mock_litellm.completion.call_count == 1
+
+    @patch("agentic.agent.agent.litellm")
+    def test_a_fallback_of_the_same_provider_keeps_the_key(self, mock_litellm, caplog):
+        output = self._run(
+            mock_litellm, caplog, "openai/gpt-4o-mini", self._rate_limit()
+        )
+        assert output.content == "Fallback response."
+        second = mock_litellm.completion.call_args_list[1].kwargs
+        assert second["model"] == "openai/gpt-4o-mini"
+        assert second["api_key"] == "sk-byok-test-not-real"
+
+    @patch("agentic.agent.agent.litellm")
+    def test_without_an_explicit_key_the_fallback_is_unchanged(self, mock_litellm):
+        import litellm
+
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.side_effect = [
+            self._rate_limit(),
+            _mock_completion_response("Fallback response."),
+        ]
+        output = Agent(model="openai/gpt-4o").run(
+            "hello", fallback_model="anthropic/claude-sonnet-4-5"
+        )
+        assert output.content == "Fallback response."
+        assert "api_key" not in mock_litellm.completion.call_args_list[1].kwargs
+
+
 class TestMaxOutputRecovery:
     @patch("agentic.agent.agent.litellm")
     def test_truncated_response_retried(self, mock_litellm):

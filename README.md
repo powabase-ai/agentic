@@ -115,6 +115,9 @@ agent = Agent(model="ollama/llama2")
 
 # Berget AI (EU-hosted open-weight models; agentic registers the provider)
 agent = Agent(model="berget/moonshotai/Kimi-K3.1-Pro")
+
+# Lyceum (open-weight models; agentic registers the provider)
+agent = Agent(model="lyceum/moonshotai/kimi-k3.1-pro")
 ```
 
 Set up API keys via environment variables:
@@ -122,13 +125,24 @@ Set up API keys via environment variables:
 export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 export BERGET_API_KEY="..."  # optional BERGET_API_BASE overrides https://api.berget.ai/v1
+export LYCEUM_API_KEY="..."  # optional LYCEUM_API_BASE overrides https://api.lyceum.technology/openai/v1
 ```
 
-agentic adds the `berget` provider to litellm's openai_like provider registry on import. If a litellm upgrade moves that registry, `agentic.llm.setup.BERGET_PROVIDER_REGISTERED` is `False`, a warning is logged, and the `berget/` models are left out of litellm's model map.
+agentic adds the `berget` and `lyceum` providers to litellm's openai_like provider registry on import. If a litellm upgrade moves that registry, `agentic.llm.setup.BERGET_PROVIDER_REGISTERED` and `LYCEUM_PROVIDER_REGISTERED` are `False`, a warning is logged, and agentic adds no `berget/` or `lyceum/` models to litellm's model map.
+
+A `berget/` or `lyceum/` call with no `api_key` and no `BERGET_API_KEY` / `LYCEUM_API_KEY` raises `agentic.llm.MissingProviderKeyError` before anything is sent: left to itself, litellm would send `OPENAI_API_KEY` to that provider. Code that calls litellm directly for these models should pass the key itself; `agentic.llm.routing.api_key_kwargs(model, api_key)` returns the argument to spread into the call.
+
+The Lyceum models are `lyceum/moonshotai/kimi-k3.1-pro`, `lyceum/z-ai/glm-5.3` (text only, no image input) and `lyceum/z-ai/glm-5.3-flash`. Kimi K3.1 Pro on Lyceum rejects the `reasoning_effort` values `minimal` and `xhigh`, so agentic sends `low` and `max` for them.
+
+On an agent run's last step (`max_steps`, or the token budget spent) the model may not call a tool. Where the provider accepts `tool_choice: "none"` (Anthropic, OpenAI, Azure, OpenRouter, Gemini, Mistral, Berget, Lyceum), the tools stay in the request and their use is forbidden; elsewhere they are left out. If the model still calls a tool there, the call is not stored: the loop ends without running it, and a stored call with no result would be refused when the next turn replays the history.
+
+A final answer is checked for chat-template markup the provider should have consumed (`agentic.llm.clean_final_answer`, public so a host can apply the same rule), on every entry point: `run()`, `arun()`, `stream()` and `astream()`. End-of-turn tokens it ends with (`<|im_end|>`, `<|end|>`, `<|eot_id|>`, ...) are stripped and the answer kept. An answer in which tool-call markup starts the text or a line (after optional spaces, outside a fenced code block) is withheld: that is a tool call the model wrote as text (Kimi's `<|tool_call_begin|>` or `<|open|>…<|sep|>`, Llama's `<|python_tag|>`, a gpt-oss header addressed `to=` a tool, GLM's `<tool_call>…<arg_key>`, Mistral's `[TOOL_CALLS]`, DeepSeek's `<｜tool▁calls▁begin｜>`, ...). A complete Kimi call counts anywhere outside a code span or fenced block, also right after prose on the same line: a call section (`<|tool_calls_section_begin|>` then `<|tool_call_begin|>`) or `<|open|>name<|sep|>`. The run completes without content, as with an empty answer, the stored message holds the same, and a `final_answer_withheld` event is emitted on the context. Markup anywhere else ships as written, so an answer can quote it: a single token after text on the same line, or anything in a code span or a fenced code block. So does any other token, such as `<|endoftext|>` mentioned in prose. Streamed content (`content_delta` events in `run()`, the chunks and `on_content_delta` of `stream()`, the chunks of `astream()`) follows the same rule as it arrives: a trailing end-of-turn token or tool-call markup is never streamed, so without markup the streamed text equals the returned answer. A line that may still become markup is held until it is resolved; `<tool_call>`, `<|open|>` and a gpt-oss header for at most 256 characters, after which they are prose. Text before tool-call markup may already have been streamed; a host withdraws it on `final_answer_withheld`.
+
+`Agent(parallel_tool_calls=False)` asks the model for at most one tool call per step (`True` allows several); it is sent on every step that offers tools the model may call. Left at `None`, nothing is sent and the provider's default applies. It is not sent, and a `parallel_tool_calls_not_sent` warning is logged once per model, to a model litellm does not list the parameter for (`agentic.llm.routing.supports_parallel_tool_calls`; the OpenAI o-series, Ollama and Cohere, which litellm would refuse, and the o-series on Azure), or on a run with `response_format` (on some Claude models litellm forces the format through a tool choice that the parameter would replace). litellm drops it for Gemini and Bedrock, so there it has no effect.
 
 Streaming agent model calls time out after `AGENT_LLM_TIMEOUT_SECONDS` (default `300`) without a response. On a stream this bounds the wait for each chunk, not the length of the answer, and it applies per attempt, so litellm's retries still run. `0` or less uses litellm's own default (6000s). Non-streaming calls always use litellm's default, since a timeout there would cap the whole generation.
 
-Inline (base64 data URL) images in an agent's request are capped at `AGENT_MAX_INLINE_IMAGE_BYTES` (default `20000000`), so a run whose tools return many images stays under the provider's maximum request size. Over the cap, the oldest images in the request are swapped for a short text note, newest first kept; the system message, the run's question and the newest user message are never changed. `0` or less turns the cap off. Request size limits differ by provider and platform (from 20 MB to over 100 MB); set the cap below the limit of the one you use.
+Inline (base64 data URL) images in an agent's request are capped at `AGENT_MAX_INLINE_IMAGE_BYTES` (default `20000000`), so a run whose tools return many images stays under the provider's maximum request size. Over the cap, the oldest images in the request are swapped for a short text note, newest first kept; the system message, the run's question and the newest user message are never changed. `0` or less turns the cap off. Request size limits differ by provider and platform (from 20 MB to over 100 MB); set the cap below the limit of the one you use. For a provider with a known lower limit (`agentic.llm.setup.PROVIDER_MAX_REQUEST_BYTES`: Lyceum, 15 MB), the images are also kept within what that limit leaves once the rest of the request is counted.
 
 `AGENT_MAX_IMAGES_PER_REQUEST` caps the number of images in a request the same way, oldest removed first. It is off by default (`0`). Unlike the byte cap it counts remote image URLs too, because providers count them.
 
