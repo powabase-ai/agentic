@@ -224,6 +224,12 @@ def _run_request(input: str | list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
+# A text part of a tool result this short (and not blank) that sits directly
+# before an image part is that image's caption, e.g. a page label, and goes
+# with the image (see `_build_tool_message`). Longer text is content.
+_IMAGE_CAPTION_MAX_CHARS = 200
+
+
 def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
     """Build a tool result message, handling multimodal content.
 
@@ -233,13 +239,34 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
     user message to be appended *after* all tool messages (APIs require all
     tool responses to be consecutive).
 
+    A caption travels with its image: a short, non-blank text part directly
+    before an image part (``_IMAGE_CAPTION_MAX_CHARS``) goes in the user
+    message, directly before that image, and not in the tool message, so the
+    model sees it once and next to the image it names. Any other text part
+    goes in the tool message.
+
     Returns (tool_message, optional_user_message).
     """
     if isinstance(result, list):
+
+        def is_text(item) -> bool:
+            return isinstance(item, dict) and item.get("type") == "text"
+
+        def is_image(item) -> bool:
+            return isinstance(item, dict) and item.get("type") == "image_url"
+
+        captions = {
+            i
+            for i, item in enumerate(result[:-1])
+            if is_text(item)
+            and is_image(result[i + 1])
+            and 0 < len((item.get("text") or "").strip())
+            and len(item.get("text") or "") <= _IMAGE_CAPTION_MAX_CHARS
+        }
         text_parts = [
             item.get("text", "")
-            for item in result
-            if isinstance(item, dict) and item.get("type") == "text"
+            for i, item in enumerate(result)
+            if is_text(item) and i not in captions
         ]
         tool_msg = {
             "role": "tool",
@@ -249,9 +276,7 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
             else "[Retrieved multimodal content]",
         }
         image_blocks = [
-            item
-            for item in result
-            if isinstance(item, dict) and item.get("type") == "image_url"
+            item for i, item in enumerate(result) if is_image(item) or i in captions
         ]
         if image_blocks:
             user_msg = {
