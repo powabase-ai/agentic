@@ -242,8 +242,9 @@ def _build_tool_message(
 
     Each image keeps its place by a numbered marker (``[image n]``, counted
     per call). The tool message holds every text part, in order, with the
-    marker where the image was: on the line of the text right before it (a
-    label such as ``PDF page 3: [image 1]``), else on its own line. The user
+    marker where the image was: on the same line when the text right before
+    it is a label, ending in ":" (``PDF page 3: [image 1]``), else on its own
+    line, so a sentence is never read as naming the image. The user
     message holds only fixed text this function writes: the lead line, a line
     naming the call (``tc_id``, as the tool message's ``tool_call_id``, and
     ``tool_name``), and the marker directly before each image. No text the
@@ -268,7 +269,7 @@ def _build_tool_message(
                 images += 1
                 marker = _image_marker(images)
                 image_blocks += [{"type": "text", "text": marker}, item]
-                if after_text and lines[-1].strip() and not lines[-1].endswith("\n"):
+                if after_text and lines[-1].rstrip(" \t").endswith(":"):
                     lines[-1] = f"{lines[-1]} {marker}"
                 else:
                     lines.append(marker)

@@ -9,7 +9,9 @@ number, under a per-document header -- ended up apart from the image, and the
 model could only pair them by counting.
 
 Nothing moves now. The tool message keeps every text part, in order, and
-writes a numbered marker (``[image n]``, per tool call) where each image was:
+writes a numbered marker (``[image n]``, per tool call) where each image was,
+on the line of a label (text ending in ":") right before it, else on its own
+line:
 
     [1] (Source: a)
     PDF page 3: [image 1]
@@ -181,6 +183,25 @@ class TestBuildToolMessage:
             _text("[image 2]"),
             _image("B"),
         ]
+
+    def test_a_label_ending_in_a_colon_shares_its_line(self):
+        tool_msg, _ = _build_tool_message("c1", [_text("PDF page 3:  "), _image("A")])
+
+        assert tool_msg["content"] == "PDF page 3:   [image 1]"
+
+    def test_a_sentence_before_an_image_gets_the_marker_on_its_own_line(self):
+        # Only a label reads as naming the image after it; a sentence such as
+        # an error about another page must not.
+        tool_msg, _ = _build_tool_message(
+            "c1", [_text("Error: page 2 could not be rendered."), _image("P3")]
+        )
+
+        assert tool_msg["content"] == "Error: page 2 could not be rendered.\n[image 1]"
+
+    def test_a_label_ending_in_a_newline_gets_the_marker_on_the_next_line(self):
+        tool_msg, _ = _build_tool_message("c1", [_text("PDF page 3:\n"), _image("A")])
+
+        assert tool_msg["content"] == "PDF page 3:\n\n[image 1]"
 
     def test_text_ending_in_a_newline_gets_the_marker_on_the_next_line(self):
         tool_msg, _ = _build_tool_message("c1", [_text("A passage.\n"), _image("A")])
@@ -461,4 +482,4 @@ def test_no_tool_text_reaches_a_user_message(mock_litellm, mode):
     messages = _request(mock_litellm, 1)
     assert not any(INJECTION in t for t in _user_texts(messages))
     tool_msg = next(m for m in messages if m["role"] == "tool")
-    assert f"{INJECTION} [image 1]" in tool_msg["content"]
+    assert f"{INJECTION}\n[image 1]" in tool_msg["content"]
