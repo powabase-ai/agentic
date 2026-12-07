@@ -7,6 +7,10 @@
 
 * add Lyceum as an LLM provider ([#57](https://github.com/powabase-ai/agentic/issues/57)) ([9dbdc43](https://github.com/powabase-ai/agentic/commit/9dbdc43cf99ad4d496dba5da21b0242dee38f01c))
 
+### ⚠ Behaviour change
+
+* An `Agent` with an explicit `api_key` no longer falls back to a `fallback_model` of another provider. The run fails with no request to the fallback, and `model_fallback_skipped` is logged. This also blocks openai→azure, anthropic→bedrock/vertex_ai, gemini→vertex_ai and fallbacks to keyless or IAM-authenticated providers (for example Ollama, Bedrock, Vertex AI). To keep a cross-provider fallback, leave `api_key` unset and set each provider's key in its environment variable.
+
 ## [0.9.0](https://github.com/powabase-ai/agentic/compare/v0.8.1...v0.9.0) (2026-12-06)
 
 
