@@ -153,6 +153,8 @@ def test_an_a4_page_at_150_dpi_estimates_close_above_what_kimi_k3_1_pro_bills():
         "gpt-5-mini",
         "openai/responses/gpt-5-mini",
         "azure/my-deployment",
+        "azure/gpt-4o",
+        "azure/gpt-5",
         "openrouter/openai/gpt-4o",
         "mistral/mistral-large-latest",
         "berget/zai-org/GLM-5.3-Flash",
@@ -182,6 +184,14 @@ def test_models_that_take_parallel_tool_calls(model):
         "o4-mini",
         "o3-pro",
         "openai/responses/o3",
+        # litellm lists it for every Azure model; the o-series does not take
+        # it on OpenAI.
+        "azure/o1",
+        "azure/o3",
+        "azure/o3-mini",
+        "azure/o4-mini",
+        "azure/o3-pro",
+        "azure/responses/o3",
         "ollama_chat/llama3",
         "ollama/llama3",
         "cohere_chat/command-r",
@@ -190,3 +200,8 @@ def test_models_that_take_parallel_tool_calls(model):
 )
 def test_models_that_do_not_take_parallel_tool_calls(model):
     assert not supports_parallel_tool_calls(model)
+
+
+@pytest.mark.parametrize("model", [123, True, 1.5, None, "", b"gpt-4o"])
+def test_a_model_that_is_not_a_string_does_not_take_parallel_tool_calls(model):
+    assert supports_parallel_tool_calls(model) is False

@@ -1,8 +1,11 @@
 """The final-answer rule: trailing end-of-turn tokens are stripped, an answer
-with tool-call markup is withheld, any other text ships as written; and the
-streamed form of the rule agrees with it at every split of the text."""
+in which tool-call markup starts the text or a line (outside a code fence) is
+withheld, any other text ships as written; and the streamed form of the rule
+agrees with it at every split of the text, in time linear in its length."""
 
 from __future__ import annotations
+
+import time
 
 import pytest
 
@@ -12,11 +15,11 @@ from agentic.llm.answer_markup import StreamingAnswerFilter
 # Tool calls written as text, one per model family. Invented arguments.
 TOOL_CALL_MARKUP = {
     "kimi_sections": (
-        "Let me search. <|tool_calls_section_begin|><|tool_call_begin|>"
+        "Let me search.\n<|tool_calls_section_begin|><|tool_call_begin|>"
         'functions.search:0<|tool_call_argument_begin|>{"q": "invented"}'
         "<|tool_call_end|><|tool_calls_section_end|>"
     ),
-    "kimi_k3_1": 'Checking.<|open|>search<|sep|>{"query": "invented"}<|close|>',
+    "kimi_k3_1": 'Checking.\n<|open|>search<|sep|>{"query": "invented"}<|close|>',
     "kimi_k3_1_nested": (
         '<|open|>tools<|sep|><|open|>call tool="lookup" index="1"<|sep|>'
         '<|open|>argument key="q"<|sep|>x<|close|>argument<|sep|><|close|>'
@@ -24,6 +27,7 @@ TOOL_CALL_MARKUP = {
     "generic_tool_call": '<|tool_call|>{"name": "search", "arguments": {}}',
     "generic_tool_dash_call": '<|tool-call|>{"name": "search"}',
     "llama_python_tag": '<|python_tag|>{"name": "search", "parameters": {}}',
+    "indented": 'Searching:\n   <|python_tag|>{"name": "search", "parameters": {}}',
     "gpt_oss_call": (
         "<|channel|>commentary to=functions.search <|constrain|>json"
         '<|message|>{"q": "x"}<|call|>'
@@ -75,6 +79,32 @@ ORDINARY = [
     "Ends with <|im_e",
 ]
 
+# Answers that quote tool-call markup: in prose, in a code span, in a fenced
+# code block, or after text on the same line. They ship as written.
+QUOTED_MARKUP = [
+    "Mistral prefixes a call with [TOOL_CALLS] and a JSON list.",
+    "GLM wraps calls in `<tool_call>name<arg_key>k</arg_key>` tags.",
+    "GLM wraps calls in <tool_call>name<arg_key>k</arg_key> tags.",
+    "Llama 3 starts a built-in call with `<|python_tag|>`; gpt-oss ends with "
+    "`<|call|>`; Kimi opens a section with `<|tool_calls_section_begin|>`.",
+    "Kimi K3.1 writes `<|open|>name<|sep|>{...}<|close|>`.",
+    "DeepSeek: `" + "｜".join(["<", "tool▁calls▁begin", ">"]) + "`.",
+    "Let me search. <|tool_calls_section_begin|><|tool_call_begin|>x",
+    "Checking.<|open|>search<|sep|>{}<|close|>",
+    'Formats:\n```\n[TOOL_CALLS][{"name": "x"}]\n<|python_tag|>{}\n```\nDone.',
+    "Formats:\n~~~text\n<tool_call>x\n<arg_key>k</arg_key>\n~~~\n",
+    "  ```\n<|open|>a<|sep|>\n  ```",
+    "Unclosed fence:\n```\n<|python_tag|>{}",
+    # A two-part opener whose second part comes too late is prose.
+    "<tool_call>" + "x" * 300 + "<arg_key>",
+    "<|open|>" + "x" * 300 + "<|sep|>",
+    "<tool_call>search</tool_call> then <arg_key>",
+    "<|channel|>final\nthe answer to=be",
+]
+
+# Markup at a line start outside a fence, after a fence closed.
+AFTER_A_FENCE = "Example:\n```\n<|python_tag|>{}\n```\n<|python_tag|>{}"
+
 
 @pytest.mark.parametrize("text", TOOL_CALL_MARKUP.values(), ids=TOOL_CALL_MARKUP)
 def test_tool_call_markup_is_withheld(text):
@@ -91,6 +121,19 @@ def test_trailing_end_of_turn_tokens_are_stripped(raw, cleaned):
 @pytest.mark.parametrize("text", ORDINARY)
 def test_other_text_ships_as_written(text):
     assert clean_final_answer(text) == text
+
+
+@pytest.mark.parametrize("text", QUOTED_MARKUP)
+def test_quoted_markup_ships_as_written(text):
+    assert clean_final_answer(text) == text
+
+
+def test_markup_after_a_closed_fence_is_withheld():
+    assert clean_final_answer(AFTER_A_FENCE) is None
+
+
+def test_a_backtick_fence_with_a_backtick_in_its_info_is_no_fence():
+    assert clean_final_answer("```a`b\n<|python_tag|>{}") is None
 
 
 def test_none_stays_none():
@@ -111,6 +154,8 @@ _ALL_TEXTS = [
     *TOOL_CALL_MARKUP.values(),
     *(raw for raw, _ in TRAILING_END_OF_TURN.values()),
     *ORDINARY,
+    *QUOTED_MARKUP,
+    AFTER_A_FENCE,
     "Before.<|im_end|> After the token.",
     "<tool_call>search</tool_call> then text, and <arg_key> later",
 ]
@@ -137,7 +182,48 @@ def test_the_stream_agrees_with_the_rule_at_every_split(text):
 def test_text_after_tool_call_markup_is_not_streamed():
     shown, withheld = _stream(TOOL_CALL_MARKUP["kimi_sections"], [6, 15, 40])
     assert withheld
-    assert shown == "Let me search. "
+    assert shown == "Let me search.\n"
+
+
+@pytest.mark.parametrize("opener", ["<tool_call>", "<|open|>", "x <tool_call>"])
+def test_a_long_answer_after_an_opener_streams_in_linear_time(opener):
+    """An opener whose second part never comes is held for at most
+    _TWO_PART_REACH characters, then shown as prose; each delta is read
+    once, so 200k characters in 4-character deltas take well under a
+    second."""
+    text = opener + "y" * 200_000
+    shown: list[str] = []
+    answer_filter = StreamingAnswerFilter(shown.append)
+    started = time.process_time()
+    for i in range(0, len(text), 4):
+        answer_filter.feed(text[i : i + 4])
+        if i == 2_000:
+            # Shown as it arrives, not at the end.
+            assert len("".join(shown)) > 1_000
+    shown_before_the_end = len("".join(shown))
+    answer_filter.finish()
+    assert time.process_time() - started < 1.0
+    assert shown_before_the_end > len(text) - 300
+    assert "".join(shown) == text
+
+
+def test_prose_quoting_an_opener_streams_as_it_arrives():
+    prose = "The quick brown fox jumps over the lazy dog. " * 600
+    text = "GLM wraps calls in `<tool_call>` tags. " + prose
+    shown: list[str] = []
+    answer_filter = StreamingAnswerFilter(shown.append)
+    for i in range(0, len(text), 4):
+        answer_filter.feed(text[i : i + 4])
+    assert "".join(shown) == text
+
+
+def test_an_opener_is_held_until_its_reach_passes():
+    shown: list[str] = []
+    answer_filter = StreamingAnswerFilter(shown.append)
+    answer_filter.feed("Intro.\n<tool_call>search\n")
+    assert "".join(shown) == "Intro.\n"
+    answer_filter.feed("x" * 300)
+    assert "".join(shown).startswith("Intro.\n<tool_call>search\nxx")
 
 
 def test_a_prose_token_streams_once_text_follows_it():

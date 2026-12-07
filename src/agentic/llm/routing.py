@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -563,24 +564,43 @@ def accepts_tool_choice_none(model: str) -> bool:
     return provider in _TOOL_CHOICE_NONE_PROVIDERS or provider in OPENAI_LIKE_PROVIDERS
 
 
+# An o-series model name (o1, o3-mini, o4-mini, o3-pro, ...).
+_O_SERIES = re.compile(r"o\d+(?:[-_.]|\Z)")
+
+
 def supports_parallel_tool_calls(model: str) -> bool:
     """Whether a request to ``model`` may carry ``parallel_tool_calls``.
 
     True when litellm lists the parameter for the model
-    (``litellm.get_supported_openai_params``), and for the providers agentic
-    adds to litellm's openai_like registry (Berget, Lyceum), which litellm
-    lists nothing for and to which it passes the parameter through as given.
-    False otherwise, and when litellm cannot resolve the model: litellm
-    refuses an unsupported parameter before sending anything
-    (``UnsupportedParamsError``: the OpenAI o-series, Ollama, Cohere).
+    (``litellm.get_supported_openai_params``), and for Berget and Lyceum,
+    two of the providers agentic adds to litellm's openai_like registry,
+    which litellm lists nothing for and to which it passes the parameter
+    through as given. Those two were measured to accept it; other
+    JSON-registered openai-compatible providers litellm lists nothing for
+    get False, the safe side (the parameter is then left out). False
+    otherwise, and when litellm cannot resolve the model: litellm refuses an
+    unsupported parameter before sending anything (``UnsupportedParamsError``:
+    the OpenAI o-series, Ollama, Cohere).
+
+    False for an Azure deployment named for an o-series model
+    (``azure/o3-mini``, ``azure/responses/o3``): litellm lists the parameter
+    for every Azure model, but the o-series does not take it on OpenAI, and
+    Azure serves the same models (not measured on Azure).
 
     Listed but not honoured: litellm drops the parameter for Gemini (also on
     Vertex AI) and Bedrock, so there ``False`` has no effect.
 
     ``model`` is the model a request is sent under: for an OpenAI reasoning
-    model, the routed ``openai/responses/<model>`` form."""
+    model, the routed ``openai/responses/<model>`` form. False for anything
+    but a non-empty string."""
+    if not isinstance(model, str) or not model:
+        return False
     if _openai_like_provider(model) is not None:
         return True
+    if model.startswith("azure/"):
+        name = model.removeprefix("azure/").removeprefix("responses/")
+        if _O_SERIES.match(name):
+            return False
     try:
         with _quiet_litellm():
             supported = litellm.get_supported_openai_params(model=model)

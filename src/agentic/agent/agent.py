@@ -355,6 +355,43 @@ def _without_blocks_after_edit(
     ]
 
 
+def _report_answer_withheld(
+    context: ExecutionContext, model: str, step: int, content_chars: int
+) -> None:
+    """Log (without the text) and emit ``final_answer_withheld``: the final
+    answer held tool-call markup, so the run completes without content."""
+    logger.warning(
+        "final_answer_withheld",
+        extra={
+            "model": model,
+            "step": step,
+            "reason": "tool_call_markup",
+            "content_chars": content_chars,
+        },
+    )
+    context.emit_event(
+        {
+            "type": "final_answer_withheld",
+            "step": step,
+            "reason": "tool_call_markup",
+        }
+    )
+
+
+def _final_answer(
+    content: Any, context: ExecutionContext, model: str, step: int
+) -> Any:
+    """``content`` under the final-answer rule (``clean_final_answer``):
+    trailing end-of-turn tokens stripped; None, reported as withheld, when
+    it holds tool-call markup. Anything but a string is returned as it is."""
+    if not isinstance(content, str):
+        return content
+    cleaned = clean_final_answer(content)
+    if cleaned is None:
+        _report_answer_withheld(context, model, step, len(content))
+    return cleaned
+
+
 def _within_image_budget(
     messages: list[dict[str, Any]],
     task_message: dict[str, Any] | None,
@@ -491,7 +528,7 @@ class Agent:
                      provider's default (parallel calls allowed). Not sent,
                      with a warning ``parallel_tool_calls_not_sent`` logged
                      once per model: to a model litellm does not list the
-                     parameter for (the OpenAI o-series, Ollama, Cohere; see
+                     parameter for (the OpenAI o-series, also on Azure, Ollama, Cohere; see
                      ``agentic.llm.routing.supports_parallel_tool_calls``),
                      and on a run with ``response_format``. litellm drops it
                      for Gemini and Bedrock, so it has no effect there.
@@ -1582,7 +1619,12 @@ class Agent:
                     # results after it is refused (HTTP 400) when the next turn
                     # replays the history. The last step forbids tool use
                     # (tool_choice "none") or offers no tools; an upstream that
-                    # ignores that still gets here.
+                    # ignores that still gets here. With no text beside the
+                    # calls the answer is None on both paths (a stream
+                    # assembles "", a plain response has None).
+                    if not assistant_msg.content:
+                        assistant_msg.content = None
+                        msg_dict["content"] = None
                     logger.warning(
                         "last_step_tool_calls_dropped",
                         extra={
@@ -1908,29 +1950,11 @@ class Agent:
             # back -- the run completes without content -- and logged without
             # the text. The stored message gets the same content, and a
             # streamed answer was filtered by the same rule.
-            content = assistant_msg.content
-            if isinstance(content, str):
-                cleaned = clean_final_answer(content)
-                if cleaned is None:
-                    logger.warning(
-                        "final_answer_withheld",
-                        extra={
-                            "model": state.current_model,
-                            "step": step,
-                            "reason": "tool_call_markup",
-                            "content_chars": len(content),
-                        },
-                    )
-                    context.emit_event(
-                        {
-                            "type": "final_answer_withheld",
-                            "step": step,
-                            "reason": "tool_call_markup",
-                        }
-                    )
-                if cleaned != content:
-                    working_messages[-1] = {**working_messages[-1], "content": cleaned}
-                content = cleaned
+            content = _final_answer(
+                assistant_msg.content, context, state.current_model, step
+            )
+            if content != assistant_msg.content:
+                working_messages[-1] = {**working_messages[-1], "content": content}
 
             # PreResponse hook: allow hooks to inspect/block/modify final output
             if hooks and content:
@@ -2005,7 +2029,10 @@ class Agent:
         """
         Async version of run().
 
-        Execute the agent asynchronously with the given input.
+        Execute the agent asynchronously with the given input. The content
+        follows the final-answer rule (``agentic.llm.clean_final_answer``), as
+        in ``run()``: None, with ``final_answer_withheld`` emitted on the
+        context, when the answer holds tool-call markup.
 
         Args:
             input: The user input. Can be a string or a list of message dicts.
@@ -2045,8 +2072,10 @@ class Agent:
                 **api_key_kwargs(self.model, self.api_key),
             )
 
-            # Extract response content
-            content = response.choices[0].message.content
+            # The response content under the final-answer rule, as in run().
+            content = _final_answer(
+                response.choices[0].message.content, context, self.model, 1
+            )
 
             # Extract usage (including extended token details)
             usage = self._extract_usage(response)
@@ -2091,6 +2120,13 @@ class Agent:
         per-token deltas can be observed via the optional callbacks while the
         assembled message (thinking_blocks + provider-specific fields) still
         feeds ``extract_reasoning_artifact`` at end of stream.
+
+        The answer follows the final-answer rule
+        (``agentic.llm.clean_final_answer``), as in ``run()``: the yielded
+        chunks and ``on_content_delta`` pass through it as they arrive, and
+        the returned and stored content is the cleaned answer. An answer with
+        tool-call markup comes back as None, and ``final_answer_withheld`` is
+        emitted on the context.
         """
         from agentic.llm.streaming import accumulate_stream
 
@@ -2140,6 +2176,12 @@ class Agent:
                 if on_content_delta is not None:
                     on_content_delta(d)
 
+            # Content deltas pass through the final-answer rule as they
+            # arrive, as in run(): the chunks and on_content_delta never show
+            # a trailing end-of-turn token or tool-call markup that the
+            # returned answer would not contain.
+            answer_filter = StreamingAnswerFilter(_on_content)
+
             def _on_reasoning(d: str) -> None:
                 if on_reasoning_delta is not None:
                     on_reasoning_delta(d)
@@ -2148,11 +2190,12 @@ class Agent:
                 try:
                     msg, _finish_reason, usage = accumulate_stream(
                         response,
-                        on_content_delta=_on_content,
+                        on_content_delta=answer_filter.feed,
                         on_reasoning_delta=_on_reasoning,
                         abort_signal=abort_signal,
                         model=self.model,
                     )
+                    answer_filter.finish()
                     result_holder["msg"] = msg
                     result_holder["usage"] = usage
                 except Exception as worker_exc:
@@ -2210,7 +2253,7 @@ class Agent:
                 requested_effort=effort,
             )
 
-            final_content = assistant_msg.content
+            final_content = _final_answer(assistant_msg.content, context, self.model, 1)
             messages.append({"role": "assistant", "content": final_content})
 
             return AgentOutput(
@@ -2260,6 +2303,12 @@ class Agent:
     ) -> AsyncGenerator[str]:
         """Async stream the agent's response, yielding content chunks.
 
+        The chunks follow the final-answer rule
+        (``agentic.llm.clean_final_answer``), as in ``run()``: a trailing
+        end-of-turn token or tool-call markup is never yielded, and when the
+        answer is withheld ``final_answer_withheld`` is emitted on the
+        context (text before the markup may have been yielded).
+
         Note: astream() does not surface AgentOutput. Use stream() if you need
         the reasoning artifact.
         """
@@ -2284,10 +2333,26 @@ class Agent:
             **api_key_kwargs(self.model, self.api_key),
         )
 
-        # Yield chunks as they arrive
+        # Yield chunks as they arrive, under the final-answer rule (as in
+        # run()): a trailing end-of-turn token or tool-call markup is never
+        # yielded.
+        shown: list[str] = []
+        answer_filter = StreamingAnswerFilter(shown.append)
+        content_chars = 0
         async for chunk in response:
             if chunk.choices and chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+                delta = chunk.choices[0].delta.content
+                content_chars += len(delta)
+                answer_filter.feed(delta)
+                if shown:
+                    text = "".join(shown)
+                    shown.clear()
+                    yield text
+        answer_filter.finish()
+        if shown:
+            yield "".join(shown)
+        if answer_filter.withheld:
+            _report_answer_withheld(context, self.model, 1, content_chars)
 
     def _execute_single_tool(
         self, tc, tools, context, step, tool_rules=None, hooks=None

@@ -1130,7 +1130,7 @@ class TestChatTemplateTokensInTheFinalAnswer:
     @pytest.mark.parametrize(
         "answer",
         [
-            'Checking.<|open|>lookup<|sep|>{"q": "x"}<|close|>',
+            'Checking.\n<|open|>lookup<|sep|>{"q": "x"}<|close|>',
             '<|python_tag|>{"name": "lookup", "parameters": {}}',
             "<tool_call>lookup\n<arg_key>q</arg_key><arg_value>x</arg_value>",
             '[TOOL_CALLS][{"name": "lookup", "arguments": {}}]',
@@ -1236,7 +1236,7 @@ class TestChatTemplateTokensInTheFinalAnswer:
                     tool_calls=[{"name": "lookup", "args": {"q": "x"}}],
                     finish_reason="tool_calls",
                 ),
-                _mock_streaming_response(content="Let me search. " + self._LEAKED),
+                _mock_streaming_response(content="Let me search.\n" + self._LEAKED),
             ],
         )
         assert output.status.is_success(), output.error
@@ -1249,6 +1249,55 @@ class TestChatTemplateTokensInTheFinalAnswer:
         # shown on this event.
         assert deltas == "Looking. "
         assert [e["type"] for e in events].count("final_answer_withheld") == 1
+
+    @pytest.mark.parametrize(
+        "answer",
+        ["Use a <", "Ends with <|im_e", "Intro.\n<tool_call>search"],
+    )
+    @patch("agentic.agent.agent.litellm")
+    def test_a_streamed_answer_whose_tail_is_held_shows_all_of_it(
+        self, mock_litellm, monkeypatch, answer
+    ):
+        """The filter holds the tail until the stream ends; the loop's
+        finish() releases it."""
+        output, events, deltas = self._streamed(
+            mock_litellm, monkeypatch, [_mock_streaming_response(content=answer)]
+        )
+        assert output.status.is_success(), output.error
+        assert output.content == answer
+        assert deltas == answer
+
+    @pytest.mark.parametrize(
+        ("partial", "chunk"),
+        [
+            ("Partial answer.<|im_end|>", "Partial answer."),
+            ("Partial.\n<|python_tag|>{}", None),
+            (
+                "Kimi opens with <|python_tag|> here",
+                "Kimi opens with <|python_tag|> here",
+            ),
+        ],
+    )
+    @patch("agentic.agent.agent.litellm")
+    def test_the_partial_chunk_of_a_failed_stream_follows_the_rule(
+        self, mock_litellm, monkeypatch, partial, chunk
+    ):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        from tests.fixtures.streams import content_chunks, role_chunk
+
+        def failing_stream():
+            yield role_chunk()
+            yield from content_chunks(partial, fragments=2)
+            raise ConnectionError("upstream connection dropped")
+
+        mock_litellm.completion.return_value = failing_stream()
+        events: list[dict] = []
+        output = Agent(model="gpt-4o-mini").run(
+            "question", context=ExecutionContext(on_event=events.append)
+        )
+        assert output.status.value == "failed"
+        chunks = [e["content"] for e in events if e.get("type") == "chunk"]
+        assert chunks == ([] if chunk is None else [chunk])
 
 
 class TestLastStepToolCalls:
@@ -1285,6 +1334,25 @@ class TestLastStepToolCalls:
         ]
         assert len(records) == 1
         assert records[0].tool_calls == 1
+
+    @patch("agentic.agent.agent.litellm")
+    def test_a_streamed_tool_call_on_the_last_step_stores_the_same(
+        self, mock_litellm, monkeypatch
+    ):
+        """The streaming path assembles "" where a plain response has None;
+        both store None."""
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.return_value = _mock_streaming_response(
+            tool_calls=[{"name": "lookup", "args": {"q": "a"}}],
+            finish_reason="tool_calls",
+        )
+        output = Agent(model="openai/gpt-4o").run(
+            "question", tools={"lookup": _lookup_tool()}, max_steps=1
+        )
+        assert output.status.is_success(), output.error
+        assert output.content is None
+        assert output.messages[-1] == {"role": "assistant", "content": None}
 
     @patch("agentic.agent.agent.litellm")
     def test_a_tool_call_before_the_last_step_is_stored(
