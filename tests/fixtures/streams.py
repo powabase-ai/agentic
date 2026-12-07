@@ -80,9 +80,15 @@ def reasoning_chunks(text: str, fragments: int = 4) -> list[FakeChunk]:
 
 
 def tool_call_chunks(
-    name: str, args: dict[str, Any], index: int = 0, frag_count: int = 3
+    name: str,
+    args: dict[str, Any],
+    index: int = 0,
+    frag_count: int = 3,
+    call_id: str | None = None,
 ) -> list[FakeChunk]:
     """Build chunks for a single tool call: id+name first, then arg fragments.
+
+    The call's id is ``call_id``, by default ``call_<index>``.
 
     args is serialized to JSON and split into `frag_count` pieces.
     """
@@ -104,7 +110,7 @@ def tool_call_chunks(
                         tool_calls=[
                             FakeToolCallDelta(
                                 index=index,
-                                id=f"call_{index}",
+                                id=call_id or f"call_{index}",
                                 function=FakeFunction(name=name, arguments=""),
                             )
                         ]
