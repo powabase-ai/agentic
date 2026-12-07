@@ -531,6 +531,38 @@ def _is_openai_like_reasoning_model(model: str) -> bool:
         return False
 
 
+# Providers that take ``tool_choice="none"`` with the tools still in the
+# request, so the agent loop's last step can keep its tools and forbid their
+# use instead of withholding them. litellm passes the value through to the
+# OpenAI-compatible APIs (OpenAI, Azure, OpenRouter, and the providers agentic
+# adds to its openai_like registry: Berget and Lyceum), and maps it to
+# Anthropic's ``{"type": "none"}``, Gemini's function-calling mode ``NONE``
+# and Mistral's ``"none"``. Not listed, so their last step keeps withholding
+# the tools: Bedrock (litellm refuses ``tool_choice="none"`` there unless
+# params are dropped), Ollama (litellm drops the tools instead) and every
+# provider whose handling has not been checked.
+_TOOL_CHOICE_NONE_PROVIDERS = frozenset(
+    {"anthropic", "openai", "azure", "openrouter", "gemini", "mistral"}
+)
+
+
+def accepts_tool_choice_none(model: str) -> bool:
+    """Whether a request to ``model`` may carry its tools with
+    ``tool_choice="none"`` (see ``_TOOL_CHOICE_NONE_PROVIDERS``). Gemini on
+    Vertex AI counts, as litellm maps it the way it maps Gemini; other Vertex
+    AI models do not. False when litellm cannot resolve the model."""
+    try:
+        with _quiet_litellm():
+            _, provider, _, _ = litellm.get_llm_provider(
+                model.replace("/responses/", "/", 1)
+            )
+    except Exception:
+        return False
+    if provider == "vertex_ai":
+        return "gemini" in model.lower()
+    return provider in _TOOL_CHOICE_NONE_PROVIDERS or provider in OPENAI_LIKE_PROVIDERS
+
+
 def loop_reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
     """``reasoning_call_kwargs`` plus what replaying reasoning between steps needs.
 

@@ -6,6 +6,8 @@ import itertools
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import litellm
+
 from agentic import Agent
 from agentic.agent.loop_state import LoopState
 from agentic.agent.tools import BuiltinTool
@@ -328,7 +330,7 @@ class TestToolsForwardedToCompaction:
     (full-context) compaction call entirely cache-cold.
     """
 
-    def _seen_kwargs(self, max_steps):
+    def _seen_kwargs(self, max_steps, model="gpt-4o-mini"):
         seen: dict = {}
 
         def fake_compact(messages, **kw):
@@ -340,9 +342,11 @@ class TestToolsForwardedToCompaction:
             patch("agentic.agent.agent.get_context_threshold", return_value=0),
             patch("agentic.agent.agent.compact_messages", side_effect=fake_compact),
         ):
+            mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
             mock_litellm.completion.side_effect = [_text_response()]
-            agent = Agent(model="gpt-4o-mini", system_prompt="test")
+            agent = Agent(model=model, system_prompt="test")
             agent.run(_HISTORY, tools={"probe": _probe_tool()}, max_steps=max_steps)
+            seen["real_tools"] = mock_litellm.completion.call_args.kwargs.get("tools")
         return seen
 
     def test_proactive_site_passes_tool_schemas(self):
@@ -351,13 +355,21 @@ class TestToolsForwardedToCompaction:
         names = [t["function"]["name"] for t in seen["tools"]]
         assert "probe" in names
 
-    def test_proactive_site_omits_tools_on_last_step(self):
-        # The real call drops tools on the last step to force a text answer
-        # (`step_tools = None if is_last_step else tool_schemas`). Compaction
+    def test_proactive_site_omits_tools_on_a_last_step_that_withholds_them(self):
+        # Where the provider is not known to take tool_choice="none", the real
+        # call drops tools on the last step to force a text answer. Compaction
         # sending them anyway is a prefix mismatch on exactly the call whose
         # cache we are trying to hit.
-        seen = self._seen_kwargs(max_steps=1)  # step 1 IS the last step
+        seen = self._seen_kwargs(max_steps=1, model="ollama/llama3")  # last step
+        assert seen["real_tools"] is None
         assert seen["tools"] is None
+
+    def test_proactive_site_keeps_tools_on_a_last_step_that_keeps_them(self):
+        # OpenAI takes tool_choice="none": the last step keeps its tools, and
+        # so does its compaction call.
+        seen = self._seen_kwargs(max_steps=1)  # step 1 IS the last step
+        assert seen["real_tools"] is not None
+        assert seen["tools"] == seen["real_tools"]
 
 
 class TestMaxTokensThreadedIntoThreshold:

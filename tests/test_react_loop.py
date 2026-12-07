@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import litellm
+import pytest
 
 from agentic import Agent
 from agentic.agent.tools import BuiltinTool
@@ -176,9 +177,10 @@ class TestReactLoopSafety:
         output = agent.run("Do stuff", tools={"noop": tool}, max_steps=3)
 
         assert output.steps == 3
-        # On the last step, tools should NOT be passed to litellm
+        # On the last step the model may not call a tool: OpenAI takes
+        # tool_choice="none", so the tools stay and their use is forbidden.
         last_call_kwargs = mock_litellm.completion.call_args_list[-1]
-        assert last_call_kwargs.kwargs.get("tools") is None
+        assert last_call_kwargs.kwargs["tool_choice"] == "none"
 
     @patch("agentic.agent.agent.litellm")
     def test_doom_loop_detection(self, mock_litellm):
@@ -697,19 +699,89 @@ class TestPromptCacheBreakpoints:
         assert kwargs["tools"][-1]["cache_control"] == self._EPHEMERAL
         assert _markers(kwargs) == 3
 
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "gpt-5.4",
+            "azure/my-deployment",
+            "openrouter/moonshotai/kimi-k3",
+            "gemini/gemini-2.5-pro",
+            "vertex_ai/gemini-2.5-pro",
+            "mistral/mistral-large-latest",
+            "berget/zai-org/GLM-5.3-Flash",
+            "lyceum/moonshotai/kimi-k3.1-pro",
+        ],
+    )
     @patch("agentic.agent.agent.litellm")
-    def test_non_claude_last_step_still_withholds_tools(
+    def test_last_step_keeps_tools_with_tool_choice_none_where_accepted(
+        self, mock_litellm, monkeypatch, model
+    ):
+        # Withholding the tools on the last step got an empty answer from
+        # Lyceum and the model's tool-call syntax as text from OpenRouter.
+        # Every provider that takes tool_choice="none" keeps the tools and
+        # forbids their use, as the Anthropic route always did.
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        monkeypatch.setenv("BERGET_API_KEY", "test-key")
+        monkeypatch.setenv("LYCEUM_API_KEY", "test-key")
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.return_value = _mock_completion_response("done")
+        agent = Agent(model=model, system_prompt="You are a bot.")
+        agent.run("question", tools={"lookup": self._lookup_tool()}, max_steps=1)
+
+        kwargs = mock_litellm.completion.call_args.kwargs
+        assert [t["function"]["name"] for t in kwargs["tools"]] == ["lookup"]
+        assert kwargs["tool_choice"] == "none"
+        assert _markers(kwargs) == 0
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "ollama/llama3",
+            "vertex_ai/claude-sonnet-4-5",
+            "deepseek/deepseek-chat",
+        ],
+    )
+    @patch("agentic.agent.agent.litellm")
+    def test_last_step_still_withholds_tools_elsewhere(
+        self, mock_litellm, monkeypatch, model
+    ):
+        # Bedrock: litellm refuses tool_choice="none"; Ollama: litellm drops
+        # the tools for it; the rest are unchecked. Today's behaviour stays.
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.return_value = _mock_completion_response("done")
+        agent = Agent(model=model, system_prompt="You are a bot.")
+        agent.run("question", tools={"lookup": self._lookup_tool()}, max_steps=1)
+
+        kwargs = mock_litellm.completion.call_args.kwargs
+        assert "tools" not in kwargs
+        assert "tool_choice" not in kwargs
+
+    @patch("agentic.agent.agent.litellm")
+    def test_last_step_with_response_format_withholds_tools_on_every_route(
         self, mock_litellm, monkeypatch
     ):
         monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
         mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
         mock_litellm.completion.return_value = _mock_completion_response("done")
         agent = Agent(model="gpt-5.4", system_prompt="You are a bot.")
-        agent.run("question", tools={"lookup": self._lookup_tool()}, max_steps=1)
+        agent.run(
+            "question",
+            tools={"lookup": self._lookup_tool()},
+            max_steps=1,
+            response_format={"type": "json_object"},
+        )
 
         kwargs = mock_litellm.completion.call_args.kwargs
         assert "tools" not in kwargs
         assert "tool_choice" not in kwargs
+
+    @patch("agentic.agent.agent.litellm")
+    def test_steps_before_the_last_send_no_tool_choice(self, mock_litellm, monkeypatch):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        _, calls = self._run_three_steps(mock_litellm, "gpt-5.4")
+        assert all("tool_choice" not in kwargs for kwargs in calls)
 
     @patch("agentic.agent.agent.litellm")
     def test_claude_last_step_with_response_format_withholds_tools(
@@ -831,3 +903,151 @@ class TestPromptCacheBreakpoints:
 
         assert output.usage["cached_tokens"] == 120
         assert output.usage["cache_creation_tokens"] == 80
+
+
+def _lookup_tool() -> BuiltinTool:
+    return BuiltinTool(
+        name="lookup",
+        description="Look something up",
+        input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+        handler=lambda args, ctx: "found",
+    )
+
+
+class TestParallelToolCalls:
+    """``Agent(parallel_tool_calls=...)`` goes to the provider on every step
+    that offers tools the model may call; unset, nothing is sent."""
+
+    def _calls(self, mock_litellm, monkeypatch, model="gpt-5.4", **agent_kwargs):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.side_effect = [
+            _mock_tool_call_response("lookup", '{"q": "a"}', call_id="call_1"),
+            _mock_tool_call_response("lookup", '{"q": "b"}', call_id="call_2"),
+            _mock_completion_response("done"),
+        ]
+        agent = Agent(model=model, system_prompt="You are a bot.", **agent_kwargs)
+        output = agent.run("question", tools={"lookup": _lookup_tool()}, max_steps=3)
+        assert output.status.is_success(), output.error
+        return [c.kwargs for c in mock_litellm.completion.call_args_list]
+
+    @patch("agentic.agent.agent.litellm")
+    def test_unset_sends_nothing(self, mock_litellm, monkeypatch):
+        calls = self._calls(mock_litellm, monkeypatch)
+        assert all("parallel_tool_calls" not in kwargs for kwargs in calls)
+
+    @pytest.mark.parametrize("value", [False, True])
+    @patch("agentic.agent.agent.litellm")
+    def test_set_is_sent_while_tools_may_be_called(
+        self, mock_litellm, monkeypatch, value
+    ):
+        calls = self._calls(mock_litellm, monkeypatch, parallel_tool_calls=value)
+        assert [kwargs.get("parallel_tool_calls") for kwargs in calls[:2]] == [
+            value,
+            value,
+        ]
+        # The last step forbids tool use (tool_choice="none"): no parallelism
+        # to set, and on Anthropic litellm would fold it into that tool_choice.
+        assert calls[2]["tool_choice"] == "none"
+        assert "parallel_tool_calls" not in calls[2]
+
+    @patch("agentic.agent.agent.litellm")
+    def test_not_sent_without_tools(self, mock_litellm, monkeypatch):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        mock_litellm.completion.return_value = _mock_completion_response("done")
+        Agent(model="gpt-5.4", parallel_tool_calls=False).run("question")
+        assert "parallel_tool_calls" not in mock_litellm.completion.call_args.kwargs
+
+    @patch("agentic.agent.agent.litellm")
+    def test_not_sent_on_a_last_step_that_withholds_tools(
+        self, mock_litellm, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.return_value = _mock_completion_response("done")
+        Agent(model="ollama/llama3", parallel_tool_calls=False).run(
+            "question", tools={"lookup": _lookup_tool()}, max_steps=1
+        )
+        kwargs = mock_litellm.completion.call_args.kwargs
+        assert "tools" not in kwargs
+        assert "parallel_tool_calls" not in kwargs
+
+    @pytest.mark.parametrize("value", ["false", 0, 1])
+    def test_only_a_bool_or_none_is_accepted(self, value):
+        with pytest.raises(TypeError, match="parallel_tool_calls"):
+            Agent(model="gpt-5.4", parallel_tool_calls=value)
+
+
+class TestChatTemplateTokensInTheFinalAnswer:
+    """A final answer carrying chat-template control tokens is not an answer:
+    it is withheld as an empty answer is (the run completes without content),
+    and logged without its text."""
+
+    _LEAKED = (
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0"
+        '<|tool_call_argument_begin|>{"q": "secret-ish text"}<|tool_call_end|>'
+    )
+
+    def _run(self, mock_litellm, monkeypatch, answer, caplog, **run_kwargs):
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+        mock_litellm.get_llm_provider.side_effect = litellm.get_llm_provider
+        mock_litellm.completion.return_value = _mock_completion_response(answer)
+        events: list[dict] = []
+        with caplog.at_level("WARNING", logger="agentic.agent.agent"):
+            output = Agent(model="gpt-5.4").run(
+                "question",
+                context=ExecutionContext(on_event=events.append),
+                **run_kwargs,
+            )
+        return output, events
+
+    @patch("agentic.agent.agent.litellm")
+    def test_withheld_on_the_last_step(self, mock_litellm, monkeypatch, caplog):
+        output, events = self._run(
+            mock_litellm,
+            monkeypatch,
+            self._LEAKED,
+            caplog,
+            tools={"lookup": _lookup_tool()},
+            max_steps=1,
+        )
+        assert output.status.is_success()
+        assert output.content is None
+        assert output.messages[-1] == {"role": "assistant", "content": None}
+        withheld = [e for e in events if e["type"] == "final_answer_withheld"]
+        assert len(withheld) == 1
+        assert withheld[0]["step"] == 1
+        assert withheld[0]["reason"] == "chat_template_tokens"
+        assert "<|" not in json.dumps(withheld)
+        records = [
+            r for r in caplog.records if r.getMessage() == "final_answer_withheld"
+        ]
+        assert len(records) == 1
+        assert records[0].reason == "chat_template_tokens"
+        assert records[0].content_chars == len(self._LEAKED)
+        assert "secret-ish" not in caplog.text
+        assert "<|" not in caplog.text
+
+    @pytest.mark.parametrize("answer", ["Done.<|im_end|>", "<|end|>"])
+    @patch("agentic.agent.agent.litellm")
+    def test_withheld_on_any_step(self, mock_litellm, monkeypatch, caplog, answer):
+        output, _ = self._run(mock_litellm, monkeypatch, answer, caplog)
+        assert output.status.is_success()
+        assert output.content is None
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "Plain answer [1].",
+            "a <| b |> c",  # spaces: not a template token
+            "x || y, a < b, c > d",
+            "",
+        ],
+    )
+    @patch("agentic.agent.agent.litellm")
+    def test_an_ordinary_answer_is_returned(
+        self, mock_litellm, monkeypatch, caplog, answer
+    ):
+        output, events = self._run(mock_litellm, monkeypatch, answer, caplog)
+        assert output.content == answer
+        assert not [e for e in events if e["type"] == "final_answer_withheld"]

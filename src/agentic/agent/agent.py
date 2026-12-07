@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Generator
@@ -28,6 +29,7 @@ from agentic.agent.compaction import (
     inline_image_bytes,
     limit_inline_image_bytes,
     prune_messages,
+    request_image_byte_budget,
     thinking_budget,
     truncate_messages,
     usage_anchor,
@@ -49,6 +51,7 @@ from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
 from agentic.llm.reasoning_extractor import extract_reasoning_artifact
 from agentic.llm.routing import (
+    accepts_tool_choice_none,
     api_key_kwargs,
     loop_reasoning_call_kwargs,
     maybe_route_through_responses,
@@ -265,6 +268,17 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
         }, None
 
 
+# A chat-template control token, as models' templates spell them:
+# <|im_end|>, <|tool_calls_section_begin|>, <|tool_call_begin|>. The provider
+# should consume them; one in the text means the model's output was not
+# parsed (a tool call it wrote as text, an unterminated turn).
+_CHAT_TEMPLATE_TOKEN = re.compile(r"<\|[A-Za-z0-9_.:\-]{1,64}\|>")
+
+
+def _has_chat_template_tokens(content: Any) -> bool:
+    return isinstance(content, str) and _CHAT_TEMPLATE_TOKEN.search(content) is not None
+
+
 def _provider_of(model: str) -> str | None:
     """The LiteLLM provider ``model`` routes to, or None when it cannot tell."""
     try:
@@ -356,17 +370,29 @@ def _within_image_budget(
     task_message: dict[str, Any] | None,
     max_bytes: int | None = None,
     max_images: int | None = None,
+    model: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """``messages`` with the oldest images replaced until the request fits the
     inline image byte budget and the image cap (see
     ``limit_inline_image_bytes``). ``max_bytes`` and ``max_images`` are the
     run's own tighter limits, set after a provider refused a request; None
-    means the configured ones.
+    means the configured ones. For a ``model`` whose provider limits the
+    request body (``request_image_byte_budget``), the byte budget is also
+    held within what that limit leaves for images next to the rest of the
+    request, ``tools`` included.
 
     Replacing an image rewrites an earlier message, so thinking blocks after
     it would be rejected on replay; they are dropped the way pruning drops
     them. The same list object comes back when nothing had to change.
     """
+    room = (
+        request_image_byte_budget(model, messages, tools) if model is not None else None
+    )
+    if room is not None:
+        max_bytes = (
+            room if max_bytes is None or max_bytes <= 0 else min(max_bytes, room)
+        )
     limited = limit_inline_image_bytes(
         messages, max_bytes, task_message=task_message, max_images=max_images
     )
@@ -440,6 +466,7 @@ class Agent:
         max_tokens: int | None = None,
         api_key: str | None = None,
         reasoning_effort: str | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> None:
         """
         Initialize an Agent.
@@ -465,6 +492,11 @@ class Agent:
                      ``reasoning_effort_dropped`` is emitted. The resolved
                      value is cached per model and lazily populated for
                      fallback models on first use.
+            parallel_tool_calls: Whether the model may call several tools in
+                     one step. Sent as ``parallel_tool_calls`` on every
+                     ReAct step that offers the model tools it may call;
+                     None (the default) sends nothing, which leaves the
+                     provider's default (parallel calls allowed).
         """
         self.model = model
         self.system_prompt = system_prompt
@@ -472,6 +504,14 @@ class Agent:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.api_key = api_key
+        if parallel_tool_calls is not None and not isinstance(
+            parallel_tool_calls, bool
+        ):
+            raise TypeError(
+                "parallel_tool_calls must be True, False or None, not "
+                f"{type(parallel_tool_calls).__name__}"
+            )
+        self.parallel_tool_calls = parallel_tool_calls
         self._requested_effort = reasoning_effort
         self._effort_cache: dict[str, str | None] = {}
         self._effort_cache[model] = self._resolve_effort_for_model(model)
@@ -776,12 +816,17 @@ class Agent:
 
                 is_last_step = step >= max_steps or state.budget_exhausted
 
-                # On the last step, force a text-only response. On the
-                # Anthropic route the tools stay and tool_choice="none" forbids
-                # them: a thinking block's signature binds the tool set, so
+                # On the last step, force a text-only response. Where the
+                # provider accepts it (``accepts_tool_choice_none``), the tools
+                # stay and tool_choice="none" forbids them. On the Anthropic
+                # route a thinking block's signature binds the tool set, so
                 # dropping the tools would invalidate every block the step
-                # replays. Other routes withhold the tools, as not every
-                # provider accepts tool_choice="none". Skipped when
+                # replays. Elsewhere, a model whose history is full of tool
+                # calls and that suddenly has no tools can answer with nothing
+                # (Lyceum returned an empty answer) or with its tool-call
+                # syntax as text (OpenRouter), and keeping the tools keeps the
+                # cached prefix too. Providers not known to accept
+                # tool_choice="none" withhold the tools. Skipped when
                 # response_format is set: LiteLLM implements it on Claude as a
                 # forced json_tool_call, which keeping tools + tool_choice="none"
                 # would override — response_format wins, falling back to
@@ -794,7 +839,7 @@ class Agent:
                     is_last_step
                     and bool(tool_schemas)
                     and response_format is None
-                    and _on_anthropic_route(state.current_model)
+                    and accepts_tool_choice_none(state.current_model)
                 )
                 step_tools = (
                     None if is_last_step and not forbid_tool_use else tool_schemas
@@ -812,7 +857,12 @@ class Agent:
                 # token check, so a compaction call below is sent the same,
                 # size-limited prefix the real call is.
                 limited = _within_image_budget(
-                    normalized, task_message, image_byte_budget, image_cap
+                    normalized,
+                    task_message,
+                    image_byte_budget,
+                    image_cap,
+                    model=state.current_model,
+                    tools=step_tools,
                 )
                 if limited is not normalized:
                     context.emit_event(
@@ -944,6 +994,11 @@ class Agent:
                     call_kwargs["tools"] = step_tools
                     if forbid_tool_use:
                         call_kwargs["tool_choice"] = "none"
+                    elif self.parallel_tool_calls is not None:
+                        # Only with tools the model may call: OpenAI refuses
+                        # the parameter without tools, and on Anthropic litellm
+                        # would fold it into the tool_choice that forbids them.
+                        call_kwargs["parallel_tool_calls"] = self.parallel_tool_calls
                 if response_format is not None:
                     call_kwargs["response_format"] = response_format
 
@@ -973,12 +1028,12 @@ class Agent:
                 # Claude caches only up to explicit breakpoints. They go on
                 # copies for this request: `normalized` and state.messages
                 # stay unmarked, or the markers would pile up step by step.
-                # A last step that withholds the agent's tools (every route but
-                # Anthropic's, which keeps them) is skipped: tools open the
-                # cached prefix, so it can match no earlier entry, and the loop
-                # ends after it, so nothing would read what it wrote. The
-                # Anthropic last step sends the same tools, so it is marked and
-                # reads the prefix the earlier steps cached.
+                # A last step that withholds the agent's tools (a provider
+                # that does not accept tool_choice="none") is skipped: tools
+                # open the cached prefix, so it can match no earlier entry, and
+                # the loop ends after it, so nothing would read what it wrote.
+                # The Anthropic last step sends the same tools, so it is marked
+                # and reads the prefix the earlier steps cached.
                 if step_tools or not tool_schemas:
                     cached_messages, cached_tools = add_cache_breakpoints(
                         routed_model, normalized, step_tools
@@ -1099,7 +1154,12 @@ class Agent:
                             shed_reason
                             and tighter
                             and _within_image_budget(
-                                normalized, task_message, tighter_bytes, tighter_cap
+                                normalized,
+                                task_message,
+                                tighter_bytes,
+                                tighter_cap,
+                                model=state.current_model,
+                                tools=step_tools,
                             )
                             is not normalized
                         ):
@@ -1145,6 +1205,8 @@ class Agent:
                                 task_message,
                                 image_byte_budget,
                                 image_cap,
+                                model=state.current_model,
+                                tools=step_tools,
                             )
                             compacted = compact_messages(
                                 pruned,
@@ -1661,6 +1723,8 @@ class Agent:
                         task_message,
                         image_byte_budget,
                         image_cap,
+                        model=state.current_model,
+                        tools=step_tools,
                     ),
                     anchor,
                     state.current_model,
@@ -1688,7 +1752,12 @@ class Agent:
                     # read the removed images as work done, clear the breaker
                     # on a failure and store the placeholders as the history.
                     limited_working = _within_image_budget(
-                        working_messages, task_message, image_byte_budget, image_cap
+                        working_messages,
+                        task_message,
+                        image_byte_budget,
+                        image_cap,
+                        model=state.current_model,
+                        tools=step_tools,
                     )
                     try:
                         compacted = compact_messages(
@@ -1744,6 +1813,29 @@ class Agent:
 
             # Build final output
             content = assistant_msg.content
+            if _has_chat_template_tokens(content):
+                # The model's chat-template control tokens leaked into its
+                # answer (a tool call written as text, say): not an answer.
+                # It is withheld the way an empty answer comes back -- the run
+                # completes without content -- and logged without the text.
+                logger.warning(
+                    "final_answer_withheld",
+                    extra={
+                        "model": state.current_model,
+                        "step": step,
+                        "reason": "chat_template_tokens",
+                        "content_chars": len(content),
+                    },
+                )
+                context.emit_event(
+                    {
+                        "type": "final_answer_withheld",
+                        "step": step,
+                        "reason": "chat_template_tokens",
+                    }
+                )
+                content = None
+                working_messages[-1] = {**working_messages[-1], "content": None}
 
             # PreResponse hook: allow hooks to inspect/block/modify final output
             if hooks and content:

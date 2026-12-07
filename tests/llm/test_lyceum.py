@@ -872,3 +872,190 @@ def test_agent_run_answers_a_context_overflow_with_reactive_compaction():
     assert output.status == ExecutionStatus.COMPLETED, output.error
     assert output.content == "hello"
     assert [e for e in events if e.get("type") == "reactive_compact"]
+
+
+# ===== Running Kimi on Lyceum: last step, parallel tool calls, request size =====
+
+
+def _tool_call_completion(model: str, calls: int = 1) -> dict:
+    body = _chat_completion(model)
+    body["choices"][0]["finish_reason"] = "tool_calls"
+    body["choices"][0]["message"] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": f"call_{i}",
+                "type": "function",
+                "function": {"name": "echo", "arguments": f'{{"n": {i}}}'},
+            }
+            for i in range(calls)
+        ],
+    }
+    return body
+
+
+def _scripted(answers: list[dict]):
+    """Patches answering the n-th POST with ``answers[n]``; records them."""
+    sent: list[httpx.Request] = []
+
+    def send(self, request, *args, **kwargs):
+        sent.append(request)
+        return httpx.Response(200, json=answers[len(sent) - 1], request=request)
+
+    return sent, patch.object(httpx.Client, "send", send)
+
+
+def _bodies(sent: list[httpx.Request]) -> list[dict]:
+    return [json.loads(request.content) for request in sent]
+
+
+def test_the_last_step_keeps_the_tools_and_sends_tool_choice_none(monkeypatch):
+    """Lyceum answered the last step with an EMPTY content when the tools were
+    withheld; with the tools kept and tool_choice "none" it answers."""
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    sent, p = _scripted([_tool_call_completion(KIMI), _chat_completion(KIMI)])
+    with p:
+        output = _agent(KIMI).run("hi", tools={"echo": _echo_tool()}, max_steps=2)
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert output.content == "hello"
+    first, last = _bodies(sent)
+    assert "tool_choice" not in first
+    assert [t["function"]["name"] for t in last["tools"]] == ["echo"]
+    assert last["tool_choice"] == "none"
+    # The same tool definitions as the earlier step: the cached prefix holds.
+    assert last["tools"] == first["tools"]
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_parallel_tool_calls_goes_over_the_wire(monkeypatch, value):
+    """litellm passes parallel_tool_calls through for an openai_like provider
+    as it is (no allow-list needed, unlike reasoning_effort); Lyceum honours
+    false."""
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    sent, p = _scripted([_tool_call_completion(KIMI), _chat_completion(KIMI)])
+    agent = Agent(model=KIMI, temperature=0.3, parallel_tool_calls=value)
+    with p:
+        output = agent.run("hi", tools={"echo": _echo_tool()}, max_steps=3)
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    first, second = _bodies(sent)
+    assert first["parallel_tool_calls"] is value
+    assert second["parallel_tool_calls"] is value
+
+
+def test_parallel_tool_calls_unset_is_not_sent(monkeypatch):
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    sent, p = _scripted([_tool_call_completion(KIMI, calls=3), _chat_completion(KIMI)])
+    with p:
+        output = _agent(KIMI).run("hi", tools={"echo": _echo_tool()}, max_steps=3)
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert all("parallel_tool_calls" not in body for body in _bodies(sent))
+
+
+def test_an_answer_with_chat_template_tokens_is_withheld(monkeypatch, caplog):
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    leaked = _chat_completion(KIMI)
+    leaked["choices"][0]["message"]["content"] = (
+        "<|tool_calls_section_begin|><|tool_call_begin|>functions.echo:0"
+        "<|tool_call_argument_begin|>{}<|tool_call_end|>"
+    )
+    sent, p = _scripted([_tool_call_completion(KIMI), leaked])
+    with p, caplog.at_level(logging.WARNING, logger="agentic.agent.agent"):
+        output = _agent(KIMI).run("hi", tools={"echo": _echo_tool()}, max_steps=2)
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert output.content is None
+    assert "final_answer_withheld" in caplog.text
+    assert "<|" not in caplog.text
+
+
+def _png_data_url(n_bytes: int) -> str:
+    """A data URL of about ``n_bytes``: a PNG header (1240 x 1754, an A4 page
+    at 150 DPI) and filler."""
+    import base64
+    import struct
+
+    header = (
+        b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", 1240, 1754)
+    )
+    prefix = "data:image/png;base64,"
+    raw = header + b"\x00" * ((n_bytes - len(prefix)) * 3 // 4 - len(header))
+    return prefix + base64.b64encode(raw).decode()
+
+
+def _image_heavy_input(images: int, image_bytes: int) -> list[dict]:
+    return [
+        {"role": "user", "content": "Look at these pages."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Pages:"},
+                *[
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": _png_data_url(image_bytes)},
+                    }
+                    for _ in range(images)
+                ],
+            ],
+        },
+        {"role": "assistant", "content": "Seen."},
+        {"role": "user", "content": "Now answer."},
+    ]
+
+
+def test_a_lyceum_request_stays_within_15_mb(monkeypatch):
+    """Lyceum answered an 18 MB request with HTTP 413 (16 MB passed). The
+    image guard holds a Lyceum request at 15 MB, its text included, where
+    the default inline image budget (20 MB) would send 16 MB of images."""
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    events: list[dict] = []
+    sent, p = _scripted([_chat_completion(FLASH)])
+    with p:
+        output = _agent(FLASH).run(
+            _image_heavy_input(images=4, image_bytes=4_000_000),
+            context=ExecutionContext(on_event=events.append),
+        )
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert len(sent[0].content) <= 15_000_000
+    body = json.loads(sent[0].content)
+    images = [
+        block
+        for message in body["messages"]
+        if isinstance(message["content"], list)
+        for block in message["content"]
+        if block.get("type") == "image_url"
+    ]
+    assert len(images) == 3
+    assert [e["type"] for e in events].count("inline_images_removed") == 1
+    # The history keeps every image; only the request was limited.
+    assert (
+        sum(
+            1
+            for message in output.messages
+            if isinstance(message.get("content"), list)
+            for block in message["content"]
+            if block.get("type") == "image_url"
+        )
+        == 4
+    )
+
+
+def test_another_provider_keeps_the_default_inline_image_budget(monkeypatch):
+    """Berget has no request limit in PROVIDER_MAX_REQUEST_BYTES: the same
+    16 MB of images go out whole, as before."""
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    monkeypatch.setenv("BERGET_API_KEY", "bk-test")
+    berget = "berget/zai-org/GLM-5.3-Flash"
+    sent, p = _scripted([_chat_completion(berget)])
+    with p:
+        output = Agent(model=berget).run(
+            _image_heavy_input(images=4, image_bytes=4_000_000)
+        )
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert len(sent[0].content) > 16_000_000

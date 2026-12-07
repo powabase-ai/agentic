@@ -127,6 +127,20 @@ OPENAI_LIKE_PROVIDER_KEY_ENVS: Mapping[str, str] = MappingProxyType(
 )
 OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset(OPENAI_LIKE_PROVIDER_KEY_ENVS)
 
+# The most bytes one request body may have, for a provider that refuses a
+# larger request (HTTP 413) well below the size the inline image guard allows
+# by default (agentic.agent.compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES). The
+# guard then keeps the request's images within what is left of this limit
+# after the rest of the request. A provider not listed keeps the default.
+#
+# Lyceum: a 16 MB request body passed and an 18 MB one got HTTP 413 (measured
+# 2026-12-06); 15 MB leaves a margin.
+PROVIDER_MAX_REQUEST_BYTES: Mapping[str, int] = MappingProxyType(
+    {
+        LYCEUM_PROVIDER: 15_000_000,
+    }
+)
+
 # Berget bills in EUR per 1M tokens; Powabase accounts in USD. Converted at a
 # fixed 1 EUR = 1.17 USD (December 2026); update with the prices.
 _EUR_TO_USD = 1.17

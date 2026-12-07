@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
 import math
 import os
@@ -21,6 +22,7 @@ from agentic.agent.cache import add_cache_breakpoints
 from agentic.agent.model_registry import resolve_context_window
 from agentic.agent.normalization import normalize_messages
 from agentic.llm.routing import _quiet_litellm, api_key_kwargs
+from agentic.llm.setup import PROVIDER_MAX_REQUEST_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -603,7 +605,9 @@ def _task_index(
 # one, where a lower setting is the right choice and the loop's retry after a
 # refusal (``Agent``: half the image bytes, once) is the fallback.
 # Overridable per process with ``AGENT_MAX_INLINE_IMAGE_BYTES``; 0 or less
-# turns the guard off.
+# turns the guard off. A provider known to refuse smaller requests
+# (``agentic.llm.setup.PROVIDER_MAX_REQUEST_BYTES``) gets a lower budget per
+# request, see ``request_image_byte_budget``.
 DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
 
 # Cap on the number of images in one request, off by default. Providers limit
@@ -640,6 +644,43 @@ def max_inline_image_bytes() -> int:
     """The inline image byte budget: ``AGENT_MAX_INLINE_IMAGE_BYTES`` or the
     default. 0 or less means no budget."""
     return _env_int("AGENT_MAX_INLINE_IMAGE_BYTES", DEFAULT_MAX_INLINE_IMAGE_BYTES)
+
+
+def max_request_bytes(model: str) -> int | None:
+    """The request body limit of ``model``'s provider
+    (``agentic.llm.setup.PROVIDER_MAX_REQUEST_BYTES``), or None for a
+    provider without one, or a model litellm cannot resolve."""
+    try:
+        with _quiet_litellm():
+            provider = get_llm_provider(model.replace("/responses/", "/", 1))[1]
+    except Exception:
+        return None
+    return PROVIDER_MAX_REQUEST_BYTES.get(provider)
+
+
+def request_image_byte_budget(
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int | None:
+    """The inline image byte budget for one request to ``model``.
+
+    None for a provider without a request body limit: the configured budget
+    (``max_inline_image_bytes()``) applies, as before. For a provider with
+    one (``max_request_bytes``), what is left of it once the rest of the
+    request (its text, tool calls and tool schemas, as JSON) is counted; at
+    most the configured budget while that is on, and at least 1 byte, so a
+    request whose text alone fills the limit sheds every image it may.
+    """
+    limit = max_request_bytes(model)
+    if limit is None:
+        return None
+    sent = json.dumps(
+        {"messages": messages, "tools": tools}, ensure_ascii=False, default=str
+    ).encode()
+    room = max(1, limit - (len(sent) - inline_image_bytes(messages)))
+    configured = max_inline_image_bytes()
+    return min(room, configured) if configured > 0 else room
 
 
 def max_images_per_request() -> int:
