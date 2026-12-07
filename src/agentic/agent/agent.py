@@ -44,7 +44,12 @@ from agentic.agent.message import drop_reasoning_replay_fields, reasoning_replay
 from agentic.agent.normalization import normalize_messages
 from agentic.agent.output import AgentOutput, ToolCallRecord
 from agentic.agent.session import AgentSession
-from agentic.agent.tools import ToolDefinition
+from agentic.agent.tools import (
+    ToolDefinition,
+    argument_check_enabled,
+    check_arguments,
+    parameter_names,
+)
 from agentic.execution.context import ExecutionContext
 from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
@@ -279,8 +284,9 @@ def _repeated_call_notice(tool_name: str, final: bool) -> str:
     )
     if final:
         return notice + (
-            "This happened twice, so tool use is now disabled: answer the "
-            "request with the information you already have.]"
+            "This happened twice, so tool use is disabled for the rest of this "
+            "response: answer the request with the information you already "
+            "have.]"
         )
     return notice + (
         "Change the arguments (check the tool's parameter names), try a "
@@ -2444,10 +2450,13 @@ class Agent:
         """
         tool_name = tc.function.name
         arguments_str = tc.function.arguments
+        # Why the arguments did not parse, for the argument check below.
+        invalid_json: str | None = None
         try:
             arguments = json.loads(arguments_str) if arguments_str else {}
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as decode_error:
             arguments = {}
+            invalid_json = f"{decode_error.msg} at character {decode_error.pos}"
 
         context.emit_event(
             {
@@ -2464,7 +2473,7 @@ class Agent:
 
         # === Pre-execution pipeline ===
         if tool_def:
-            # Step 1: Schema-level input validation
+            # Step 1: The tool's own input validation (validate_input)
             valid, validation_msg = tool_def.validate_input(arguments)
             if not valid:
                 result = f"Error: Input validation failed — {validation_msg}"
@@ -2527,6 +2536,39 @@ class Agent:
                     )
                 if pre_result.modified_input is not None:
                     arguments = pre_result.modified_input
+                    invalid_json = None
+
+            # Step 4: Check the arguments the tool will receive against its
+            # schema (``check_arguments``). After the hooks, so a key a hook
+            # fills in counts. A call that cannot be what the tool expects
+            # (invalid JSON, a required key missing, no known key at all) is
+            # answered with the valid parameter names instead of running the
+            # tool, which a permissive tool would answer with the same
+            # unhelpful result every time. AGENT_TOOL_ARGUMENT_CHECK=false
+            # turns this off.
+            if argument_check_enabled():
+                names = parameter_names(tool_def.input_schema)
+                if invalid_json is not None and names:
+                    problem = (
+                        f"Error: the arguments are not valid JSON ({invalid_json}). "
+                        f"Send a JSON object with: {names}."
+                    )
+                else:
+                    problem = check_arguments(tool_def.input_schema, arguments)
+                    if problem is not None:
+                        problem = f"Error: Input validation failed — {problem}"
+                if problem is not None:
+                    tool_duration_ms = int((time.monotonic() - tool_start) * 1000)
+                    return self._finish_tool(
+                        problem,
+                        tool_def,
+                        tool_name,
+                        arguments,
+                        step,
+                        context,
+                        tc,
+                        tool_duration_ms,
+                    )
 
         # === OnDelegation hook for DelegateTool ===
         if hooks and tool_def:

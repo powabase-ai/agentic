@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -34,23 +35,47 @@ _EXTRA_KEY_KEYWORDS = (
     "allOf",
     "$ref",
     "if",
+    "dependencies",
     "dependentSchemas",
     "unevaluatedProperties",
 )
 
 
+def argument_check_enabled() -> bool:
+    """Whether the agent loop checks tool-call arguments against the tool's
+    schema (``check_arguments``). On unless ``AGENT_TOOL_ARGUMENT_CHECK`` is
+    ``false`` or ``0``; read per call, like the loop's other AGENT_* settings."""
+    value = os.getenv("AGENT_TOOL_ARGUMENT_CHECK", "true").strip().lower()
+    return value not in ("false", "0")
+
+
+def parameter_names(schema: Any) -> str | None:
+    """The parameters a tool's ``schema`` lists, required ones marked, for a
+    message to the model; None when it lists none."""
+    if not isinstance(schema, dict):
+        return None
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or not properties:
+        return None
+    required = schema.get("required")
+    required = required if isinstance(required, list) else []
+    return ", ".join(
+        f"{name} (required)" if name in required else name for name in properties
+    )
+
+
 def check_arguments(schema: Any, arguments: Any) -> str | None:
     """Why ``arguments`` clearly do not fit a tool's JSON ``schema``, or None.
 
-    Conservative on purpose: a call that today's schemas allow is never
-    refused. A key in ``required`` that is missing is always reported.
-    Unknown keys (not in ``properties``) are reported when the schema
-    forbids extras (``additionalProperties: false``), or when none of the
-    provided keys is a known property and the schema does not allow extras
-    explicitly (``additionalProperties`` true or a schema,
-    ``patternProperties``, or a combinator such as ``anyOf``). A schema
-    without ``properties`` is checked for ``required`` only, and arguments
-    that are not an object are not checked.
+    Conservative on purpose: no call that works today is refused. A key in
+    ``required`` that is missing is reported. Unknown keys (not in
+    ``properties``) are reported only when none of the provided keys is a
+    known property, also under ``additionalProperties: false`` (servers that
+    publish it commonly strip unknown keys rather than refuse them), and not
+    when the schema allows extras explicitly (``additionalProperties`` true
+    or a schema, ``patternProperties``, or a keyword such as ``anyOf``). A
+    schema without ``properties`` is checked for ``required`` only, and
+    arguments that are not an object are not checked.
     """
     if not isinstance(schema, dict) or not isinstance(arguments, dict):
         return None
@@ -63,13 +88,13 @@ def check_arguments(schema: Any, arguments: Any) -> str | None:
     unknown: list[str] = []
     if isinstance(properties, dict) and properties:
         extras = schema.get("additionalProperties")
-        judged = not any(k in schema for k in _EXTRA_KEY_KEYWORDS)
-        unknown = [key for key in arguments if key not in properties]
-        if not judged or extras is True or isinstance(extras, dict):
-            unknown = []
-        elif extras is not False and len(unknown) < len(arguments):
-            # At least one known key: the extras may be meant for the tool.
-            unknown = []
+        extras_allowed = (
+            extras is True
+            or isinstance(extras, dict)
+            or any(k in schema for k in _EXTRA_KEY_KEYWORDS)
+        )
+        if not extras_allowed and not any(key in properties for key in arguments):
+            unknown = list(arguments)
 
     if not missing and not unknown:
         return None
@@ -82,11 +107,9 @@ def check_arguments(schema: Any, arguments: Any) -> str | None:
             "missing required parameter(s) " + ", ".join(map(repr, missing))
         )
     message = "; ".join(problems) + "."
-    if isinstance(properties, dict) and properties:
-        names = [
-            f"{name} (required)" if name in required else name for name in properties
-        ]
-        message += " Valid parameters: " + ", ".join(names) + "."
+    names = parameter_names(schema)
+    if names:
+        message += f" Valid parameters: {names}."
     return message + " Call the tool again with these parameter names."
 
 
@@ -105,12 +128,11 @@ class ToolDefinition:
     max_result_chars: int | None = DEFAULT_MAX_RESULT_CHARS  # None = unlimited
 
     def validate_input(self, arguments: dict[str, Any]) -> tuple[bool, str | None]:
-        """Validate input before execution: the argument keys against
-        ``input_schema`` (see ``check_arguments``). A refused call is answered
-        with a tool error and the tool does not run. Override for custom
-        validation."""
-        problem = check_arguments(self.input_schema, arguments)
-        return (problem is None), problem
+        """Validate input before execution. Override for custom validation.
+
+        The agent loop also checks the arguments against ``input_schema``
+        (``check_arguments``), after PreToolUse hooks."""
+        return True, None
 
     def execute(
         self, arguments: dict[str, Any], context: ExecutionContext | None

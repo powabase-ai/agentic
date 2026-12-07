@@ -238,6 +238,38 @@ class TestFirstDetectionWarns:
         assert len(tool_msgs) == 3
         assert sum(m["content"] != "no results" for m in tool_msgs) == 1
 
+    @patch("agentic.agent.agent.litellm")
+    def test_notice_on_a_multimodal_tool_result(self, mock_litellm):
+        # A tool returning text + an image: the text goes in the tool message
+        # (the notice after it), the image in a user message after the tool
+        # messages, which the notice leaves alone.
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+        tool = BuiltinTool(
+            name="search",
+            description="Search",
+            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+            handler=lambda args, ctx: [{"type": "text", "text": "page 1"}, image],
+        )
+        mock_litellm.completion.side_effect = [
+            _plain_tool_call("search", SEARCH_ARGS),
+            _plain_tool_call("search", SEARCH_ARGS),
+            _plain_tool_call("search", SEARCH_ARGS),
+            _plain_answer("Done."),
+        ]
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run("Find it", tools={"search": tool})
+
+        assert output.status.is_success(), output.error
+        messages = mock_litellm.completion.call_args_list[3].kwargs["messages"]
+        last_tool = max(i for i, m in enumerate(messages) if m["role"] == "tool")
+        assert messages[last_tool]["content"].startswith("page 1\n\n[Notice:")
+        after = messages[last_tool + 1]
+        assert after["role"] == "user"
+        assert image in after["content"]
+        assert "Notice" not in str(after["content"])
+        # The recorded result is what the tool returned, without the notice.
+        assert output.tool_calls[-1].result[1] == image
+
 
 class TestSecondDetectionForcesFinalAnswer:
     @patch("agentic.agent.agent.litellm")
@@ -268,8 +300,10 @@ class TestSecondDetectionForcesFinalAnswer:
         started = [e for e in output.events if e.get("type") == "step_started"]
         assert (started[-1]["step"], started[-1]["is_last_step"]) == (7, True)
         assert not any(e["is_last_step"] for e in started[:-1])
-        # The second notice tells the model tools are off now.
+        # The second notice tells the model tools are off now, scoped to this
+        # response: the notice stays in the history a later turn replays.
         notice = _tool_messages(final)[-1]["content"]
+        assert "for the rest of this response" in notice
         assert "answer" in notice.lower()
 
     @patch("agentic.agent.agent.litellm")
