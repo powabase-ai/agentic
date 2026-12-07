@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/powabase-ai/agentic/compare/v0.9.0...v0.10.0) (2026-12-07)
+
+
+### Features
+
+* add Lyceum as an LLM provider ([#57](https://github.com/powabase-ai/agentic/issues/57)) ([9dbdc43](https://github.com/powabase-ai/agentic/commit/9dbdc43cf99ad4d496dba5da21b0242dee38f01c))
+
 ## [0.9.0](https://github.com/powabase-ai/agentic/compare/v0.8.1...v0.9.0) (2026-12-06)
 
 
