@@ -163,6 +163,15 @@ class TestThroughTheLoop:
         assert "missing required" not in content
         assert output.tool_calls[0].result == content
 
+    def test_invalid_json_reason_reads_cleanly(self):
+        # json's message for a cut-off string already ends in "starting at".
+        _, _, tool_msg = _run_one_call(SEARCH_SCHEMA_REQUIRED, '{"query": "x')
+
+        content = tool_msg["content"]
+        assert "Unterminated string starting at" in content
+        assert "at at" not in content
+        assert "line 1 column" in content
+
     def test_invalid_json_without_properties_keeps_todays_behaviour(self):
         # No properties to name: the tool runs with {} as before.
         calls, _, tool_msg = _run_one_call({"type": "object"}, '{"query": ')

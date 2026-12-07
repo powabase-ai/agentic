@@ -2456,7 +2456,7 @@ class Agent:
             arguments = json.loads(arguments_str) if arguments_str else {}
         except json.JSONDecodeError as decode_error:
             arguments = {}
-            invalid_json = f"{decode_error.msg} at character {decode_error.pos}"
+            invalid_json = str(decode_error)
 
         context.emit_event(
             {
