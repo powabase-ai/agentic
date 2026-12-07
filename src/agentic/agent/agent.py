@@ -269,6 +269,40 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
         }, None
 
 
+def _repeated_call_notice(tool_name: str, final: bool) -> str:
+    """What the repeated-call guard tells the model, on the repeated call's
+    result."""
+    notice = (
+        f"[Notice: you have called `{tool_name}` 3 times in a row with "
+        "identical arguments. Repeating the same call will not change the "
+        "result. "
+    )
+    if final:
+        return notice + (
+            "This happened twice, so tool use is now disabled: answer the "
+            "request with the information you already have.]"
+        )
+    return notice + (
+        "Change the arguments (check the tool's parameter names), try a "
+        "different approach, or answer with the information you already have.]"
+    )
+
+
+def _with_repeated_call_notice(
+    messages: list[dict[str, Any]], call_id: str, notice: str
+) -> list[dict[str, Any]]:
+    """``messages`` with ``notice`` appended to the result of tool call
+    ``call_id``: the newest such result, as a provider may reuse ids across
+    steps. The guard runs right after the call, so its result is there."""
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "tool" and message.get("tool_call_id") == call_id:
+            content = message.get("content")
+            text = f"{content}\n\n{notice}" if content else notice
+            return messages[:i] + [{**message, "content": text}] + messages[i + 1 :]
+    return messages
+
+
 def _provider_of(model: str) -> str | None:
     """The LiteLLM provider ``model`` routes to, or None when it cannot tell."""
     try:
@@ -738,7 +772,7 @@ class Agent:
           Phase 2 (LLM Call) — call litellm, accumulate usage, enforce budget
           Phase 3 (Decision) — stop if no tool calls or last step
           Phase 4 (Tool Execution) — execute tools, record results
-          Phase 5 (Continuation) — compaction, doom loop check, advance state
+          Phase 5 (Continuation) — repeated-call guard, compaction, advance state
 
         Args:
             input: The user input. Can be a string or a list of message dicts
@@ -862,8 +896,12 @@ class Agent:
                 "cache_creation_tokens": 0,
                 "total_tokens": 0,
             }
-            # For doom loop detection: list of (tool_name, arguments_str) tuples
-            recent_calls: list[tuple[str, str]] = []
+            # Repeated-call guard: (tool_name, arguments_str, call_id) of the
+            # calls run, the detections so far, and whether the guard has made
+            # the next step the final answer step.
+            recent_calls: list[tuple[str, str, str]] = []
+            doom_loop_detections = 0
+            doom_loop_final_step = False
             # One free retry per run when the provider rejects a replayed
             # thinking block's signature (see the LLM-call `except`).
             thinking_backstop_used = False
@@ -904,7 +942,9 @@ class Agent:
                         reasoning_requested=reasoning_was_requested,
                     )
 
-                is_last_step = step >= max_steps or state.budget_exhausted
+                is_last_step = (
+                    step >= max_steps or state.budget_exhausted or doom_loop_final_step
+                )
 
                 # On the last step, force a text-only response. Where the
                 # provider accepts it (``accepts_tool_choice_none``), the tools
@@ -1797,7 +1837,7 @@ class Agent:
                             if user_msg:
                                 deferred_image_msgs.append(user_msg)
                             recent_calls.append(
-                                (tc.function.name, tc.function.arguments)
+                                (tc.function.name, tc.function.arguments, tc.id)
                             )
 
                 # Execute exclusive tools sequentially
@@ -1812,7 +1852,9 @@ class Agent:
                     working_messages.append(tool_msg)
                     if user_msg:
                         deferred_image_msgs.append(user_msg)
-                    recent_calls.append((tc.function.name, tc.function.arguments))
+                    recent_calls.append(
+                        (tc.function.name, tc.function.arguments, tc.id)
+                    )
 
                 # Append multimodal image messages after ALL tool messages
                 working_messages.extend(deferred_image_msgs)
@@ -1842,6 +1884,42 @@ class Agent:
                         events=collected_events,
                         reasoning_artifact=last_artifact,
                         reasoning_requested=reasoning_was_requested,
+                    )
+
+                # Repeated-call guard: the last 3 calls run were identical
+                # (same tool, same raw arguments). A model stuck on a call
+                # gets the same result each time, so the run is steered out
+                # instead of failed: the first time, a notice on the repeated
+                # call's result tells the model so; the second time, the next
+                # step is the final, tool-less answer step (as on the
+                # max_steps last step). Only a final step that produces no
+                # answer fails the run (after the loop). The notice goes on the
+                # tool result rather than in a message of its own: it is new
+                # in this step (no cached prefix or thinking signature covers
+                # it), and it needs no role a provider might refuse mid-run.
+                if (
+                    len(recent_calls) >= 3
+                    and recent_calls[-1][:2] == recent_calls[-2][:2]
+                    and recent_calls[-1][:2] == recent_calls[-3][:2]
+                ):
+                    repeated_tool, _, repeated_id = recent_calls[-1]
+                    recent_calls.clear()
+                    doom_loop_detections += 1
+                    doom_loop_final_step = doom_loop_detections >= 2
+                    context.emit_event(
+                        {
+                            "type": "doom_loop_warning",
+                            "step": step,
+                            "tool_name": repeated_tool,
+                            "repeats": 3,
+                            "detection": doom_loop_detections,
+                            "forced_final_answer": doom_loop_final_step,
+                        }
+                    )
+                    working_messages = _with_repeated_call_notice(
+                        working_messages,
+                        repeated_id,
+                        _repeated_call_notice(repeated_tool, doom_loop_final_step),
                     )
 
                 # Compaction check: summarize history if context is growing large
@@ -1919,25 +1997,6 @@ class Agent:
                     else:
                         state = state.with_compact_failure()
 
-                # Check for doom loop: last 3 calls identical
-                if len(recent_calls) >= 3:
-                    last_three = recent_calls[-3:]
-                    if last_three[0] == last_three[1] == last_three[2]:
-                        return AgentOutput(
-                            execution_id=context.execution_id,
-                            status=ExecutionStatus.FAILED,
-                            started_at=started_at,
-                            completed_at=datetime.now(),
-                            error="Doom loop detected: 3 identical tool calls in a row",
-                            messages=working_messages,
-                            usage=total_usage,
-                            steps=step,
-                            tool_calls=all_tool_calls,
-                            events=collected_events,
-                            reasoning_artifact=last_artifact,
-                            reasoning_requested=reasoning_was_requested,
-                        )
-
                 # ===== PHASE 5: CONTINUATION =====
                 if budget_msg is not None:
                     working_messages.append(budget_msg)
@@ -1955,6 +2014,27 @@ class Agent:
             )
             if content != assistant_msg.content:
                 working_messages[-1] = {**working_messages[-1], "content": content}
+
+            # The repeated-call guard forced this final step and it produced
+            # no answer either: the run fails as the guard used to fail it.
+            if doom_loop_final_step and not content:
+                return AgentOutput(
+                    execution_id=context.execution_id,
+                    status=ExecutionStatus.FAILED,
+                    started_at=started_at,
+                    completed_at=datetime.now(),
+                    error=(
+                        "Doom loop detected: 3 identical tool calls in a row, "
+                        "twice, and the final answer step produced no answer"
+                    ),
+                    messages=working_messages,
+                    usage=total_usage,
+                    steps=step,
+                    tool_calls=all_tool_calls,
+                    events=collected_events,
+                    reasoning_artifact=last_artifact,
+                    reasoning_requested=reasoning_was_requested,
+                )
 
             # PreResponse hook: allow hooks to inspect/block/modify final output
             if hooks and content:

@@ -25,6 +25,70 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Schema keywords that can make a key valid without it being listed in
+# `properties`. With any of them present, unknown keys are not judged.
+_EXTRA_KEY_KEYWORDS = (
+    "patternProperties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "$ref",
+    "if",
+    "dependentSchemas",
+    "unevaluatedProperties",
+)
+
+
+def check_arguments(schema: Any, arguments: Any) -> str | None:
+    """Why ``arguments`` clearly do not fit a tool's JSON ``schema``, or None.
+
+    Conservative on purpose: a call that today's schemas allow is never
+    refused. A key in ``required`` that is missing is always reported.
+    Unknown keys (not in ``properties``) are reported when the schema
+    forbids extras (``additionalProperties: false``), or when none of the
+    provided keys is a known property and the schema does not allow extras
+    explicitly (``additionalProperties`` true or a schema,
+    ``patternProperties``, or a combinator such as ``anyOf``). A schema
+    without ``properties`` is checked for ``required`` only, and arguments
+    that are not an object are not checked.
+    """
+    if not isinstance(schema, dict) or not isinstance(arguments, dict):
+        return None
+
+    required = schema.get("required")
+    required = required if isinstance(required, list) else []
+    missing = [k for k in required if isinstance(k, str) and k not in arguments]
+
+    properties = schema.get("properties")
+    unknown: list[str] = []
+    if isinstance(properties, dict) and properties:
+        extras = schema.get("additionalProperties")
+        judged = not any(k in schema for k in _EXTRA_KEY_KEYWORDS)
+        unknown = [key for key in arguments if key not in properties]
+        if not judged or extras is True or isinstance(extras, dict):
+            unknown = []
+        elif extras is not False and len(unknown) < len(arguments):
+            # At least one known key: the extras may be meant for the tool.
+            unknown = []
+
+    if not missing and not unknown:
+        return None
+
+    problems = []
+    if unknown:
+        problems.append("unknown parameter(s) " + ", ".join(map(repr, unknown)))
+    if missing:
+        problems.append(
+            "missing required parameter(s) " + ", ".join(map(repr, missing))
+        )
+    message = "; ".join(problems) + "."
+    if isinstance(properties, dict) and properties:
+        names = [
+            f"{name} (required)" if name in required else name for name in properties
+        ]
+        message += " Valid parameters: " + ", ".join(names) + "."
+    return message + " Call the tool again with these parameter names."
+
 
 @dataclass
 class ToolDefinition:
@@ -41,8 +105,12 @@ class ToolDefinition:
     max_result_chars: int | None = DEFAULT_MAX_RESULT_CHARS  # None = unlimited
 
     def validate_input(self, arguments: dict[str, Any]) -> tuple[bool, str | None]:
-        """Validate input before execution. Override for custom validation."""
-        return True, None
+        """Validate input before execution: the argument keys against
+        ``input_schema`` (see ``check_arguments``). A refused call is answered
+        with a tool error and the tool does not run. Override for custom
+        validation."""
+        problem = check_arguments(self.input_schema, arguments)
+        return (problem is None), problem
 
     def execute(
         self, arguments: dict[str, Any], context: ExecutionContext | None
