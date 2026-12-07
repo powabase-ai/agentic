@@ -72,6 +72,17 @@ class TestClassifyError:
         )
         assert classify_error(error) == "unrecoverable"
 
+    def test_a_missing_provider_key_is_unrecoverable_by_its_type(self):
+        """By type, whatever the model id in its message: one with "500" in
+        it would otherwise read as a server error and start a fallback."""
+        from agentic.llm import MissingProviderKeyError
+
+        error = MissingProviderKeyError(
+            "lyceum/vendor/model-500b", "lyceum", "LYCEUM_API_KEY"
+        )
+        assert classify_error(Exception(str(error))) == "model_error"
+        assert classify_error(error) == "unrecoverable"
+
     def test_request_too_large_from_provider_error_type(self):
         # A request over the provider's byte limit is a context problem the
         # reactive path can shrink, not an unrecoverable error.

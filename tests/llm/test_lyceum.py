@@ -13,6 +13,7 @@ import json
 import logging
 import subprocess
 import sys
+import textwrap
 from unittest.mock import patch
 
 import httpx
@@ -421,9 +422,9 @@ def test_a_cost_map_refresh_keeps_the_full_entries():
 
 
 def test_a_cost_map_refresh_keeps_litellm_entries_and_the_measured_keys():
-    """A start on a map that already has litellm's own Lyceum entries
-    registers only the measured keys over them; a refresh to such a map
-    again keeps litellm's prices and the measured keys."""
+    """A start on a map that already has litellm's own Lyceum entries keeps
+    their prices, with the measured keys written over them; a refresh to
+    such a map again keeps litellm's prices and the measured keys."""
     theirs = {
         "litellm_provider": "lyceum",
         "mode": "chat",
@@ -460,6 +461,122 @@ def test_a_cost_map_refresh_keeps_litellm_entries_and_the_measured_keys():
         assert after[model]["max_input_tokens"] == _CONTEXT
         assert after[model]["reasoning_effort_levels"] == list(_EFFORTS[model])
         assert after[model]["supports_vision"] is (model != GLM)
+
+
+def test_a_refresh_that_drops_the_ids_after_a_live_map_start_keeps_full_entries():
+    """The normal start: litellm's live map already has the Lyceum ids, so
+    their entries are litellm's. A later refresh adopts a map without them
+    (litellm's bundled map). The replayed registration must restore complete
+    entries, litellm's prices included, not stubs of the measured keys
+    (costed at 0, no max_output_tokens, no reasoning)."""
+    theirs = {
+        "litellm_provider": "lyceum",
+        "mode": "chat",
+        "max_input_tokens": 1_048_576,
+        "max_output_tokens": 65_536,
+        "max_tokens": 65_536,
+        "input_cost_per_token": 9e-06,
+        "output_cost_per_token": 9e-05,
+        "supports_reasoning": True,
+        "supports_function_calling": True,
+        "supports_vision": True,
+    }
+    code = (
+        "import os; os.environ['LITELLM_LOCAL_MODEL_COST_MAP'] = 'True'; "
+        "import json; import litellm; "
+        "from litellm.litellm_core_utils.get_model_cost_map import "
+        "adopt_model_cost_map; "
+        f"theirs = json.loads({json.dumps(json.dumps(theirs))}); "
+        f"models = {MODELS!r}; "
+        "bundled = dict(litellm.model_cost); "
+        "live = dict(bundled); live.update({m: dict(theirs) for m in models}); "
+        "adopt_model_cost_map(live); "
+        "import agentic; "
+        "adopt_model_cost_map({k: v for k, v in bundled.items() "
+        "if not k.startswith('lyceum/')}); "
+        "litellm.get_model_info.cache_clear() "
+        "if hasattr(litellm.get_model_info, 'cache_clear') else None; "
+        "from litellm.router_utils.reasoning_effort_capability import "
+        "resolve_supported_reasoning_efforts; "
+        "print(json.dumps({m: {**litellm.model_cost[m], "
+        "'supports_reasoning_info': litellm.supports_reasoning(model=m)} "
+        "for m in models}, default=list))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    after = json.loads(result.stdout)
+    for model in MODELS:
+        entry = after[model]
+        assert entry["input_cost_per_token"] == 9e-06, model
+        assert entry["output_cost_per_token"] == 9e-05, model
+        assert entry["max_output_tokens"] == 65_536, model
+        assert entry["supports_reasoning"] is True, model
+        assert entry["supports_reasoning_info"] is True, model
+        assert entry["max_input_tokens"] == _CONTEXT, model
+        assert entry["reasoning_effort_levels"] == list(_EFFORTS[model]), model
+        assert entry["supports_vision"] is (model != GLM), model
+        # What LYCEUM_MODELS has and litellm's entry lacks is there too.
+        assert (
+            entry["cache_read_input_token_cost"]
+            == (setup.LYCEUM_MODELS[model]["cache_read_input_token_cost"])
+        ), model
+
+
+def test_a_registration_that_fails_part_way_is_not_replayed():
+    """litellm records every payload for replay before it applies any. Should
+    it fail part-way, a later cost-map refresh must not bring the Lyceum ids
+    back into the map while the provider is gone."""
+    code = textwrap.dedent(
+        """
+        import os
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        import litellm
+        from litellm.litellm_core_utils.get_model_cost_map import (
+            adopt_model_cost_map,
+        )
+
+        real = litellm.register_model
+
+        def fails_part_way(model_cost, **kwargs):
+            lyceum = [m for m in model_cost if m.startswith("lyceum/")]
+            if not lyceum:
+                return real(model_cost, **kwargs)
+            litellm.utils._runtime_registered_model_cost.update(
+                {m: dict(v) for m, v in model_cost.items()}
+            )
+            real({lyceum[0]: model_cost[lyceum[0]]}, **kwargs)
+            raise RuntimeError("refused")
+
+        litellm.register_model = fails_part_way
+        import agentic
+        from agentic.llm import setup
+
+        assert setup.LYCEUM_PROVIDER_REGISTERED is False
+        assert setup.BERGET_PROVIDER_REGISTERED is True
+        adopt_model_cost_map(dict(litellm.model_cost))
+        print(sorted(m for m in litellm.model_cost if m.startswith("lyceum/")))
+        print(
+            sorted(
+                m
+                for m in litellm.utils._runtime_registered_model_cost
+                if m.startswith("lyceum/")
+            )
+        )
+        print("berget/zai-org/GLM-5.3-Flash" in litellm.model_cost)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    in_map, replayed, berget = result.stdout.splitlines()[-3:]
+    assert in_map == "[]"
+    assert replayed == "[]"
+    assert berget == "True"
 
 
 # ===== How agentic treats a Lyceum model =====
@@ -955,7 +1072,7 @@ def test_parallel_tool_calls_unset_is_not_sent(monkeypatch):
     assert all("parallel_tool_calls" not in body for body in _bodies(sent))
 
 
-def test_an_answer_with_chat_template_tokens_is_withheld(monkeypatch, caplog):
+def test_an_answer_with_tool_call_markup_is_withheld(monkeypatch, caplog):
     monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
     leaked = _chat_completion(KIMI)
     leaked["choices"][0]["message"]["content"] = (
@@ -1043,6 +1160,54 @@ def test_a_lyceum_request_stays_within_15_mb(monkeypatch):
         )
         == 4
     )
+
+
+def test_after_a_413_the_retry_keeps_the_tighter_budget_within_the_limit(
+    monkeypatch,
+):
+    """A request under Lyceum's 15 MB limit can still be refused with 413
+    (here by an upstream whose limit is 8 MB). The retry halves the image
+    bytes that were sent, and that tighter budget wins over the room the
+    15 MB limit leaves."""
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    events: list[dict] = []
+    sent: list[httpx.Request] = []
+
+    def send(self, request, *args, **kwargs):
+        if request.method != "POST":  # a model-list lookup
+            return httpx.Response(404, json={}, request=request)
+        sent.append(request)
+        # This upstream's real limit is lower than the one registered.
+        if len(request.content) > 8_000_000:
+            return httpx.Response(
+                413,
+                json={"error": {"message": "Request Entity Too Large"}},
+                request=request,
+            )
+        return httpx.Response(200, json=_chat_completion(FLASH), request=request)
+
+    with patch.object(httpx.Client, "send", send):
+        output = _agent(FLASH).run(
+            _image_heavy_input(images=3, image_bytes=4_000_000),
+            context=ExecutionContext(on_event=events.append),
+        )
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+
+    def images(request):
+        return [
+            block
+            for message in json.loads(request.content)["messages"]
+            if isinstance(message["content"], list)
+            for block in message["content"]
+            if block.get("type") == "image_url"
+        ]
+
+    assert len(images(sent[0])) == 3  # 12 MB of images fit in 15 MB
+    assert len(images(sent[-1])) == 1  # half of 12 MB: one 4 MB image
+    tightened = [e for e in events if e["type"] == "image_limit_tightened"]
+    assert len(tightened) == 1
+    assert tightened[0]["reason"] == "request_too_large"
 
 
 def test_another_provider_keeps_the_default_inline_image_budget(monkeypatch):

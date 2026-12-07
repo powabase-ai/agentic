@@ -563,6 +563,32 @@ def accepts_tool_choice_none(model: str) -> bool:
     return provider in _TOOL_CHOICE_NONE_PROVIDERS or provider in OPENAI_LIKE_PROVIDERS
 
 
+def supports_parallel_tool_calls(model: str) -> bool:
+    """Whether a request to ``model`` may carry ``parallel_tool_calls``.
+
+    True when litellm lists the parameter for the model
+    (``litellm.get_supported_openai_params``), and for the providers agentic
+    adds to litellm's openai_like registry (Berget, Lyceum), which litellm
+    lists nothing for and to which it passes the parameter through as given.
+    False otherwise, and when litellm cannot resolve the model: litellm
+    refuses an unsupported parameter before sending anything
+    (``UnsupportedParamsError``: the OpenAI o-series, Ollama, Cohere).
+
+    Listed but not honoured: litellm drops the parameter for Gemini (also on
+    Vertex AI) and Bedrock, so there ``False`` has no effect.
+
+    ``model`` is the model a request is sent under: for an OpenAI reasoning
+    model, the routed ``openai/responses/<model>`` form."""
+    if _openai_like_provider(model) is not None:
+        return True
+    try:
+        with _quiet_litellm():
+            supported = litellm.get_supported_openai_params(model=model)
+    except Exception:
+        return False
+    return bool(supported) and "parallel_tool_calls" in supported
+
+
 def loop_reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
     """``reasoning_call_kwargs`` plus what replaying reasoning between steps needs.
 

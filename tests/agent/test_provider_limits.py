@@ -1,5 +1,6 @@
 """Per-provider facts the agent loop reads: which providers take
-``tool_choice="none"`` with the tools kept, and which limit the request body,
+``tool_choice="none"`` with the tools kept, which take ``parallel_tool_calls``,
+and which limit the request body,
 and how that limit becomes the inline image budget. Also pins the image token
 estimate for the page images the platform sends."""
 
@@ -19,7 +20,7 @@ from agentic.agent.compaction import (
     max_request_bytes,
     request_image_byte_budget,
 )
-from agentic.llm.routing import accepts_tool_choice_none
+from agentic.llm.routing import accepts_tool_choice_none, supports_parallel_tool_calls
 from agentic.llm.setup import PROVIDER_MAX_REQUEST_BYTES
 
 KIMI = "lyceum/moonshotai/kimi-k3.1-pro"
@@ -142,3 +143,50 @@ def test_an_a4_page_at_150_dpi_estimates_close_above_what_kimi_k3_1_pro_bills():
     for every model."""
     assert _image_tokens(_png_page(1240, 1754)) == 2900
     assert 2845 <= _image_tokens(_png_page(1240, 1754)) <= 2845 * 1.02
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-4o",
+        "openai/gpt-4o",
+        "gpt-5-mini",
+        "openai/responses/gpt-5-mini",
+        "azure/my-deployment",
+        "openrouter/openai/gpt-4o",
+        "mistral/mistral-large-latest",
+        "berget/zai-org/GLM-5.3-Flash",
+        "lyceum/moonshotai/kimi-k3.1-pro",
+        "lyceum/z-ai/glm-5.3-flash",
+        "groq/llama-3.3-70b-versatile",
+        "deepseek/deepseek-chat",
+        "xai/grok-4",
+        "anthropic/claude-3-5-sonnet-20241022",
+        "claude-opus-4-8",
+        # Listed by litellm, which then drops it: no effect there.
+        "gemini/gemini-2.5-pro",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+    ],
+)
+def test_models_that_take_parallel_tool_calls(model):
+    assert supports_parallel_tool_calls(model)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        # litellm raises UnsupportedParamsError for these, 0 requests sent.
+        "o3",
+        "o3-mini",
+        "o4-mini",
+        "o3-pro",
+        "openai/responses/o3",
+        "ollama_chat/llama3",
+        "ollama/llama3",
+        "cohere_chat/command-r",
+        "not-a-model-anyone-knows",
+    ],
+)
+def test_models_that_do_not_take_parallel_tool_calls(model):
+    assert not supports_parallel_tool_calls(model)

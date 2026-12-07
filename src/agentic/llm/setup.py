@@ -262,6 +262,13 @@ def _register_models(models: dict[str, dict]) -> None:
 _ADDED_PROVIDER_CONFIGS: dict[str, object] = {}
 
 
+def _litellm_replay_table() -> dict | None:
+    """litellm's table of register_model payloads, replayed after a cost-map
+    refresh (a private attribute; None if this litellm has none)."""
+    table = getattr(litellm.utils, "_runtime_registered_model_cost", None)
+    return table if isinstance(table, dict) else None
+
+
 def _register_provider_models(
     provider: str, model_ids: tuple[str, ...], register: Callable[[], None]
 ) -> bool:
@@ -270,6 +277,12 @@ def _register_provider_models(
     provider back out: its ids would otherwise be callable with no entry in
     the model map (no price, no capabilities). False in that case."""
     absent = [model for model in model_ids if model not in litellm.model_cost]
+    replay = _litellm_replay_table()
+    replayed = {
+        model: replay[model]
+        for model in model_ids
+        if replay is not None and model in replay
+    }
     try:
         register()
     except Exception:
@@ -283,6 +296,15 @@ def _register_provider_models(
         )
         for model in absent:
             litellm.model_cost.pop(model, None)
+        # register_model records every payload for replay before it applies
+        # any, so a call that failed partway would bring the models back at
+        # the next cost-map refresh, with the provider gone.
+        if replay is not None:
+            for model in model_ids:
+                if model in replayed:
+                    replay[model] = replayed[model]
+                else:
+                    replay.pop(model, None)
         added = _ADDED_PROVIDER_CONFIGS.pop(provider, None)
         try:
             from litellm.llms.openai_like.json_loader import JSONProviderRegistry
@@ -445,23 +467,27 @@ _LYCEUM_MEASURED_KEYS = (
 
 
 def _register_lyceum_models() -> None:
-    """One register_model call: the full entry for a model litellm's map
-    lacks, only the measured keys for one it has. register_model merges into
-    an existing entry, so every other key of litellm's entry (prices, other
-    capabilities) is left as it is.
+    """One register_model call with a complete entry per model: LYCEUM_MODELS'
+    entry, overlaid with the values of litellm's entry where its map has one
+    (prices, other capabilities), overlaid with the measured keys.
 
-    One payload per model, because litellm keeps each model's latest payload
-    and replays it after a cost-map refresh: a second, measured-keys-only call
-    would replace the full entry there, and a refresh that drops a Lyceum id
-    would then leave a three-key stub (no prices, no reasoning)."""
-    litellm.register_model(
-        {
-            model: copy.deepcopy(entry)
-            if model not in litellm.model_cost
-            else {key: copy.deepcopy(entry[key]) for key in _LYCEUM_MEASURED_KEYS}
-            for model, entry in LYCEUM_MODELS.items()
-        }
-    )
+    Complete, because litellm keeps each model's latest payload and replays
+    it after a cost-map refresh. A refresh can adopt a map without these ids
+    (litellm's bundled map, after an import that saw the live one); a payload
+    of the measured keys alone would then leave a three-key stub, with no
+    prices (calls costed at 0) and no reasoning. One call, because a second
+    call would replace the first payload in that replay table."""
+    payloads = {}
+    for model, entry in LYCEUM_MODELS.items():
+        litellm_entry = litellm.model_cost.get(model) or {}
+        payloads[model] = copy.deepcopy(
+            {
+                **entry,
+                **{k: v for k, v in litellm_entry.items() if v is not None},
+                **{key: entry[key] for key in _LYCEUM_MEASURED_KEYS},
+            }
+        )
+    litellm.register_model(payloads)
 
 
 # False when litellm's openai_like registry could not take the provider, or
