@@ -32,7 +32,14 @@ MARKUP = [
     "section_begin|><|tool_call_begin|>functions.search:0",
     '<|tool_call_argument_begin|>{"q": "invented"}<|tool_call_end|>',
 ]
-# Markup quoted after text on the same line: an answer, shipped as written.
+# A complete Kimi call after prose on the same line, cut across deltas.
+INLINE = [
+    "Let me search. <|tool_calls_",
+    "section_begin|><|tool_call_begin|>functions.search:0",
+    '<|tool_call_argument_begin|>{"q": "invented"}<|tool_call_end|>',
+]
+# A single token quoted after text on the same line: an answer, shipped as
+# written.
 QUOTED = ["Kimi opens a call with ", "<|tool_call_begin|>", " in its template."]
 # A tail held until the stream ends (it may still become a token).
 HELD_TAIL = ["Use a ", "<"]
@@ -58,18 +65,19 @@ def _run_stream(agent: Agent, context: ExecutionContext, received: list[str]):
 
 
 @pytest.mark.parametrize(
-    ("deltas", "expected"),
+    ("deltas", "expected", "shown"),
     [
-        (END_OF_TURN, "Hello world."),
-        (QUOTED, "".join(QUOTED)),
-        (HELD_TAIL, "Use a <"),
-        (MARKUP, None),
+        (END_OF_TURN, "Hello world.", "Hello world."),
+        (QUOTED, "".join(QUOTED), "".join(QUOTED)),
+        (HELD_TAIL, "Use a <", "Use a <"),
+        (MARKUP, None, "Let me search.\n"),
+        (INLINE, None, "Let me search. "),
     ],
-    ids=["end_of_turn", "quoted", "held_tail", "markup"],
+    ids=["end_of_turn", "quoted", "held_tail", "markup", "inline"],
 )
 class TestEntryPoints:
     @patch("agentic.agent.agent.litellm")
-    def test_stream(self, mock_litellm, deltas, expected):
+    def test_stream(self, mock_litellm, deltas, expected, shown):
         mock_litellm.completion.return_value = fake_stream(*_chunks(deltas))
         events: list[dict] = []
         received: list[str] = []
@@ -80,17 +88,14 @@ class TestEntryPoints:
         assert output.status.is_success(), output.error
         assert output.content == expected
         assert output.messages[-1] == {"role": "assistant", "content": expected}
-        if expected is None:
-            assert "".join(chunks) == "Let me search.\n"
-        else:
-            assert "".join(chunks) == expected
+        assert "".join(chunks) == shown
         assert received == chunks
         withheld = [e for e in events if e["type"] == "final_answer_withheld"]
         assert len(withheld) == (1 if expected is None else 0)
 
     @pytest.mark.asyncio
     @patch("agentic.agent.agent.litellm")
-    async def test_astream(self, mock_litellm, deltas, expected):
+    async def test_astream(self, mock_litellm, deltas, expected, shown):
         async def completion(**kwargs):
             async def chunks():
                 for chunk in _chunks(deltas):
@@ -107,16 +112,13 @@ class TestEntryPoints:
             )
         ]
 
-        if expected is None:
-            assert "".join(chunks) == "Let me search.\n"
-        else:
-            assert "".join(chunks) == expected
+        assert "".join(chunks) == shown
         withheld = [e for e in events if e["type"] == "final_answer_withheld"]
         assert len(withheld) == (1 if expected is None else 0)
 
     @pytest.mark.asyncio
     @patch("agentic.agent.agent.litellm")
-    async def test_arun(self, mock_litellm, deltas, expected):
+    async def test_arun(self, mock_litellm, deltas, expected, shown):
         async def completion(**kwargs):
             message = SimpleNamespace(content="".join(deltas))
             return SimpleNamespace(

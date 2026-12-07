@@ -1,6 +1,7 @@
 """The final-answer rule: trailing end-of-turn tokens are stripped, an answer
-in which tool-call markup starts the text or a line (outside a code fence) is
-withheld, any other text ships as written; and the streamed form of the rule
+in which tool-call markup starts the text or a line (outside a code fence),
+or that holds a complete Kimi call outside code, is withheld, any other text
+ships as written; and the streamed form of the rule
 agrees with it at every split of the text, in time linear in its length."""
 
 from __future__ import annotations
@@ -28,6 +29,18 @@ TOOL_CALL_MARKUP = {
     "generic_tool_dash_call": '<|tool-call|>{"name": "search"}',
     "llama_python_tag": '<|python_tag|>{"name": "search", "parameters": {}}',
     "indented": 'Searching:\n   <|python_tag|>{"name": "search", "parameters": {}}',
+    # A complete Kimi call counts anywhere outside code, also after prose on
+    # the same line.
+    "kimi_inline_section": (
+        "Let me search. <|tool_calls_section_begin|><|tool_call_begin|>"
+        'functions.search:0<|tool_call_argument_begin|>{"q": "invented"}'
+        "<|tool_call_end|><|tool_calls_section_end|>"
+    ),
+    "kimi_inline_section_spaced": (
+        "Done <|tool_calls_section_begin|>\n  <|tool_call_begin|>functions.x:0"
+    ),
+    "kimi_inline_open": 'Checking.<|open|>search<|sep|>{"query": "invented"}<|close|>',
+    "kimi_inline_after_a_closed_span": "See `x`, then <|open|>search<|sep|>{}",
     "gpt_oss_call": (
         "<|channel|>commentary to=functions.search <|constrain|>json"
         '<|message|>{"q": "x"}<|call|>'
@@ -89,8 +102,16 @@ QUOTED_MARKUP = [
     "`<|call|>`; Kimi opens a section with `<|tool_calls_section_begin|>`.",
     "Kimi K3.1 writes `<|open|>name<|sep|>{...}<|close|>`.",
     "DeepSeek: `" + "｜".join(["<", "tool▁calls▁begin", ">"]) + "`.",
-    "Let me search. <|tool_calls_section_begin|><|tool_call_begin|>x",
-    "Checking.<|open|>search<|sep|>{}<|close|>",
+    # A single Kimi token in prose, or both in prose apart.
+    "Kimi opens a call with <|tool_call_begin|> in its template.",
+    "Kimi opens a section with <|tool_calls_section_begin|> and then a call.",
+    "Kimi K3.1 uses <|open|> and <|sep|> around a name.",
+    "Kimi K3.1 opens with <|open|>",
+    # A complete Kimi call in a code span or a fenced block.
+    "Kimi writes `<|tool_calls_section_begin|><|tool_call_begin|>` first.",
+    "Inline: ``<|open|>search<|sep|>{}`` and more.",
+    "Unclosed span: `<|open|>search<|sep|>{}",
+    "Kimi:\n```\nLet me search. <|tool_calls_section_begin|><|tool_call_begin|>x\n```",
     'Formats:\n```\n[TOOL_CALLS][{"name": "x"}]\n<|python_tag|>{}\n```\nDone.',
     "Formats:\n~~~text\n<tool_call>x\n<arg_key>k</arg_key>\n~~~\n",
     "  ```\n<|open|>a<|sep|>\n  ```",
@@ -185,7 +206,23 @@ def test_text_after_tool_call_markup_is_not_streamed():
     assert shown == "Let me search.\n"
 
 
-@pytest.mark.parametrize("opener", ["<tool_call>", "<|open|>", "x <tool_call>"])
+def test_text_after_an_inline_kimi_call_is_not_streamed():
+    shown, withheld = _stream(TOOL_CALL_MARKUP["kimi_inline_section"], [6, 20, 40])
+    assert withheld
+    assert shown == "Let me search. "
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [
+        "<tool_call>",
+        "<|open|>",
+        "x <tool_call>",
+        "x <|open|>",
+        "x <|tool_calls_section_begin|>",
+        "x `",
+    ],
+)
 def test_a_long_answer_after_an_opener_streams_in_linear_time(opener):
     """An opener whose second part never comes is held for at most
     _TWO_PART_REACH characters, then shown as prose; each delta is read

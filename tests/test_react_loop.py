@@ -1131,6 +1131,8 @@ class TestChatTemplateTokensInTheFinalAnswer:
         "answer",
         [
             'Checking.\n<|open|>lookup<|sep|>{"q": "x"}<|close|>',
+            'Checking.<|open|>lookup<|sep|>{"q": "x"}<|close|>',
+            "Looking. <|tool_calls_section_begin|><|tool_call_begin|>functions.x:0",
             '<|python_tag|>{"name": "lookup", "parameters": {}}',
             "<tool_call>lookup\n<arg_key>q</arg_key><arg_value>x</arg_value>",
             '[TOOL_CALLS][{"name": "lookup", "arguments": {}}]',

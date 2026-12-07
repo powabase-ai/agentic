@@ -6,16 +6,23 @@ still reach the answer text:
 - an end-of-turn token at the very end (``<|im_end|>``, ``<|end|>``,
   ``<|eot_id|>``, ...): the answer before it is complete, and the token is
   stripped;
-- tool-call markup (``<|tool_call_begin|>``, ``<|python_tag|>``,
-  ``[TOOL_CALLS]``, ...) that starts the answer or starts a line (after
-  optional spaces), outside a Markdown code fence: the model wrote a tool
-  call as text that the provider did not parse. That text is not an answer,
-  and is withheld.
+- tool-call markup: the model wrote a tool call as text that the provider
+  did not parse. That text is not an answer, and is withheld. It counts
+  where it starts the answer or starts a line (after optional spaces),
+  outside a Markdown code fence (``<|tool_call_begin|>``,
+  ``<|python_tag|>``, ``[TOOL_CALLS]``, ...); and, anywhere outside a code
+  fence or code span, a complete Kimi call: a call section
+  (``<|tool_calls_section_begin|>`` then ``<|tool_call_begin|>``) or
+  ``<|open|>name<|sep|>``. Those two are how Kimi writes a call right after
+  its prose, on the same line.
 
 Markup anywhere else is left alone, so an answer that quotes it ships as
-written: in prose ("GLM wraps calls in <tool_call> tags."), in a code span,
-or in a fenced code block. So is any other ``<|word|>`` ("GPT-2 ends a
-document with ``<|endoftext|>``.").
+written: a single token in prose ("GLM wraps calls in <tool_call> tags."),
+anything in a code span or a fenced code block. So is any other
+``<|word|>`` ("GPT-2 ends a document with ``<|endoftext|>``."). For the
+inline Kimi forms, a code span is counted from an opening backtick run to
+the same run on the same line, or to the end of the line when it is never
+closed.
 
 ``clean_final_answer`` is the rule, public so a host or an app can apply the
 same one to text it holds. The agent applies it to every final answer, on
@@ -174,6 +181,74 @@ def _could_open_fence(head: str) -> bool:
     )
 
 
+# A complete Kimi call, withheld anywhere outside code: a call section,
+# <|tool_calls_section_begin|><|tool_call_begin|>..., and the K3.1 form
+# <|open|>name<|sep|> (a name with no space before it and no tag in it, so
+# prose naming the two tokens, "<|open|> and <|sep|>", stays prose).
+_INLINE_OPENERS = ("<|tool_calls_section_begin|>", "<|open|>")
+_INLINE_MARKUP = re.compile(
+    r"<\|tool_calls_section_begin\|>\s{0,64}<\|tool_call_begin\|>"
+    r"|<\|open\|>[^\s<>|][^<>\n|]{0,63}<\|sep\|>"
+)
+# What the code-span and line tracking reads: backtick runs, line breaks,
+# and the inline openers.
+_INLINE_TOKEN = re.compile(r"`+|\n|" + "|".join(re.escape(o) for o in _INLINE_OPENERS))
+
+
+class _InlineScanner:
+    """Finds the inline openers that are outside code, reading the text
+    once: a backtick run opens a code span on its line and the same run
+    closes it; a line in a code fence (``line_fences``: one entry per line
+    break, whether the line after it is in a fence) holds no markup."""
+
+    def __init__(self) -> None:
+        self.pos = 0  # where to read on
+        self._span = 0  # the length of the open code span's run, 0: none
+        self._in_fence = False
+
+    def scan(
+        self, buf: str, base: int, line_fences: deque[bool], *, final: bool
+    ) -> list[int]:
+        """The openers outside code in ``buf`` (the text from offset
+        ``base``) from ``pos`` on, as offsets. Unless ``final``, a backtick
+        run at the end is left for the next call (it may go on)."""
+        end = base + len(buf)
+        found = []
+        for token in _INLINE_TOKEN.finditer(buf, max(self.pos, base) - base):
+            text = token.group()
+            if text[0] == "`":
+                if token.end() == len(buf) and not final:
+                    self.pos = base + token.start()
+                    return found
+                if not self._span:
+                    self._span = len(text)
+                elif self._span == len(text):
+                    self._span = 0
+            elif text == "\n":
+                self._span = 0
+                self._in_fence = line_fences.popleft()
+            elif not self._span and not self._in_fence:
+                found.append(base + token.start())
+            self.pos = base + token.end()
+        # An opener cut off at the end is read again with the next text.
+        self.pos = max(self.pos, end - max(len(o) for o in _INLINE_OPENERS) + 1)
+        return found
+
+
+def _inline_markup(text: str) -> bool:
+    """Whether a complete Kimi call appears outside code."""
+    fences = _FenceTracker()
+    line_fences: deque[bool] = deque()
+    line_start = 0
+    while (newline := text.find("\n", line_start)) >= 0:
+        fences.feed(text[line_start:newline])
+        fences.end_line()
+        line_fences.append(fences.in_fence)
+        line_start = newline + 1
+    found = _InlineScanner().scan(text, 0, line_fences, final=True)
+    return any(_INLINE_MARKUP.match(text, start) for start in found)
+
+
 def _markup_at_line_starts(text: str) -> bool:
     """Whether tool-call markup starts the text or a line of it, outside a
     code fence."""
@@ -194,17 +269,19 @@ def _markup_at_line_starts(text: str) -> bool:
 
 
 def clean_final_answer(text: str | None) -> str | None:
-    """``text`` as a final answer may be shown: None when tool-call markup
-    (a tool call the model wrote as text) starts it or starts one of its
-    lines, after optional spaces and outside a Markdown code fence; else
-    ``text`` without the end-of-turn tokens it ends with (``<|im_end|>``,
-    ``<|end|>``, ``<|eot_id|>``, ...). Whitespace before the first of those
-    tokens is kept. Any other text, including markup quoted in prose or in
-    code and a ``<|word|>`` in prose, is returned as it is. None stays
-    None."""
+    """``text`` as a final answer may be shown: None when it holds a tool
+    call the model wrote as text: tool-call markup that starts it or starts
+    one of its lines (after optional spaces, outside a Markdown code fence),
+    or a complete Kimi call (``<|tool_calls_section_begin|>`` then
+    ``<|tool_call_begin|>``, or ``<|open|>name<|sep|>``) anywhere outside a
+    code fence or code span. Else ``text`` without the end-of-turn tokens it
+    ends with (``<|im_end|>``, ``<|end|>``, ``<|eot_id|>``, ...); whitespace
+    before the first of those tokens is kept. Any other text, including a
+    single token quoted in prose, markup in code and a ``<|word|>`` in
+    prose, is returned as it is. None stays None."""
     if text is None:
         return None
-    if _markup_at_line_starts(text):
+    if _markup_at_line_starts(text) or _inline_markup(text):
         return None
     return _TRAILING_END_OF_TURN.sub("", text)
 
@@ -239,6 +316,28 @@ _TWO_PART = (
 _CANDIDATE_REACH = max(len(o) for o, _, _ in _TWO_PART) + _TWO_PART_REACH + 16
 
 
+def _proper_prefixes(literal: str) -> str:
+    return "(?:" + "|".join(re.escape(literal[:i]) for i in range(len(literal))) + ")"
+
+
+# An inline opener that may still become _INLINE_MARKUP.
+_INLINE_PARTIAL = re.compile(
+    r"<\|tool_calls_section_begin\|>\s{0,64}"
+    + _proper_prefixes("<|tool_call_begin|>")
+    + r"\Z|<\|open\|>(?:[^\s<>|][^<>\n|]{0,63}"
+    + _proper_prefixes("<|sep|>")
+    + r")?\Z"
+)
+# No inline candidate is undecided once this much text follows its start.
+_INLINE_REACH = 128
+# What a delta can end with that the next one may complete into an
+# end-of-turn token or an inline opener: held until it does or does not.
+_TAIL_PREFIXES = _END_OF_TURN_PREFIXES | frozenset(
+    o[:i] for o in _INLINE_OPENERS for i in range(1, len(o))
+)
+_LONGEST_TAIL = max(len(p) for p in _TAIL_PREFIXES)
+
+
 def _may_become_markup(tail: str) -> bool:
     """Whether text at a line start that is ``tail`` so far, and does not
     match ``_TOOL_CALL_MARKUP`` yet, can still turn into markup as more text
@@ -261,10 +360,12 @@ class StreamingAnswerFilter:
 
     ``feed`` each delta; ``finish`` when the stream ends. ``emit`` receives
     the text that may be shown. Text that may turn out to be markup is held
-    until a later delta resolves it: an end-of-turn token cut off at the end
-    of a delta, end-of-turn tokens with nothing after them yet, and the start
-    of a line that may still become tool-call markup (a two-part opener such
-    as ``<tool_call>`` for at most ``_TWO_PART_REACH`` characters). Once
+    until a later delta resolves it: an end-of-turn token or inline opener
+    cut off at the end of a delta, a backtick run at the end, end-of-turn
+    tokens with nothing after them yet, the start of a line that may still
+    become tool-call markup (a two-part opener such as ``<tool_call>`` for at
+    most ``_TWO_PART_REACH`` characters), and an inline Kimi opener that may
+    still become a complete call (at most ``_INLINE_REACH``). Once
     tool-call markup appears nothing more is emitted, so the markup itself is
     never shown. Text before it may have been, and the host withdraws it when
     the run reports the answer withheld.
@@ -288,6 +389,10 @@ class StreamingAnswerFilter:
         # [where to read on (past the spaces read so far), where the line's
         # text starts (None while only spaces have arrived)].
         self._candidates: deque[list[int | None]] = deque([[0, None]])
+        # Inline Kimi openers outside code that may still become a call.
+        self._inline = _InlineScanner()
+        self._line_fences: deque[bool] = deque()
+        self._inline_candidates: deque[int] = deque()
         # The trailing run of end-of-turn tokens and whitespace, if any.
         self._run_start: int | None = None
         self._run_pos = 0
@@ -301,17 +406,20 @@ class StreamingAnswerFilter:
         self._buf += delta
         self._end += len(delta)
         self._track_lines(delta, start)
-        if self._check_candidates():
+        if self._check_candidates() or self._check_inline():
             self.withheld = True
             self._buf = ""
             self._candidates.clear()
+            self._inline_candidates.clear()
             return
         self._track_end_of_turn()
-        held = self._end - self._partial_end_of_turn()
+        held = self._end - self._partial_tail()
         if self._run_start is not None:
             held = min(held, self._run_start)
         if self._candidates and self._candidates[0][1] is not None:
             held = min(held, self._candidates[0][1])
+        if self._inline_candidates:
+            held = min(held, self._inline_candidates[0])
         if held > self._base:
             self._show(held)
 
@@ -344,6 +452,7 @@ class StreamingAnswerFilter:
                 return
             self._fences.feed(delta[pos:newline])
             self._fences.end_line()
+            self._line_fences.append(self._fences.in_fence)
             if not self._fences.in_fence:
                 self._candidates.append([start + newline + 1, None])
             pos = newline + 1
@@ -368,6 +477,23 @@ class StreamingAnswerFilter:
             if _TOOL_CALL_MARKUP.match(window):
                 return True
             if len(window) < _CANDIDATE_REACH and _may_become_markup(window):
+                return False
+            candidates.popleft()
+        return False
+
+    def _check_inline(self) -> bool:
+        """Find the new inline openers and resolve them in order, up to the
+        first still open; True on a complete Kimi call."""
+        self._inline_candidates.extend(
+            self._inline.scan(self._buf, self._base, self._line_fences, final=False)
+        )
+        candidates = self._inline_candidates
+        while candidates:
+            offset = candidates[0] - self._base
+            window = self._buf[offset : offset + _INLINE_REACH]
+            if _INLINE_MARKUP.match(window):
+                return True
+            if len(window) < _INLINE_REACH and _INLINE_PARTIAL.match(window):
                 return False
             candidates.popleft()
         return False
@@ -400,13 +526,15 @@ class StreamingAnswerFilter:
                 return
             self._run_start = self._run_pos = base + found.start()
 
-    def _partial_end_of_turn(self) -> int:
-        """The length of an end-of-turn token cut off at the end of the
-        text not shown yet (0 when there is none)."""
-        for size in range(min(_LONGEST_END_OF_TURN - 1, len(self._buf)), 0, -1):
-            if self._buf[-size:] in _END_OF_TURN_PREFIXES:
-                return size
-        return 0
+    def _partial_tail(self) -> int:
+        """The length of the end of the text not shown yet that the next
+        delta may complete: an end-of-turn token or inline opener cut off,
+        or a backtick run, which may go on (0 when there is none)."""
+        backticks = len(self._buf) - len(self._buf.rstrip("`"))
+        for size in range(min(_LONGEST_TAIL, len(self._buf)), 0, -1):
+            if self._buf[-size:] in _TAIL_PREFIXES:
+                return max(size, backticks)
+        return backticks
 
 
 _SPACE = re.compile(r"\s+")
