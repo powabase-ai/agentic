@@ -606,8 +606,9 @@ def _task_index(
 # refusal (``Agent``: half the image bytes, once) is the fallback.
 # Overridable per process with ``AGENT_MAX_INLINE_IMAGE_BYTES``; 0 or less
 # turns the guard off. A provider known to refuse smaller requests
-# (``agentic.llm.setup.PROVIDER_MAX_REQUEST_BYTES``) gets a lower budget per
-# request, see ``request_image_byte_budget``.
+# (``agentic.llm.setup.PROVIDER_MAX_REQUEST_BYTES``, or
+# ``AGENT_PROVIDER_MAX_REQUEST_BYTES``) gets a lower budget per request, see
+# ``request_image_byte_budget``.
 DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
 
 # Cap on the number of images in one request, off by default. Providers limit
@@ -618,8 +619,13 @@ DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
 # process with ``AGENT_MAX_IMAGES_PER_REQUEST``; 0 or less means no cap.
 DEFAULT_MAX_IMAGES_PER_REQUEST = 0
 
+# In place of every image the limits remove, whichever limit and whichever
+# message: one text, so a message reads the same from one step to the next
+# and the provider's prompt cache still matches it. It also steers the model:
+# an image that did not fit is not shown by asking for the same again.
 IMAGE_REMOVED_PLACEHOLDER = (
-    "[image removed to keep the request within the provider's limits]"
+    "[image removed to keep the request within the provider's limits; to see "
+    "it, narrow the search or ask for fewer pages]"
 )
 
 
@@ -646,16 +652,71 @@ def max_inline_image_bytes() -> int:
     return _env_int("AGENT_MAX_INLINE_IMAGE_BYTES", DEFAULT_MAX_INLINE_IMAGE_BYTES)
 
 
+_bad_limit_entries_logged: set[str] = set()
+
+
+def provider_max_request_bytes() -> dict[str, int]:
+    """The request body limit per provider: ``PROVIDER_MAX_REQUEST_BYTES``
+    (``agentic.llm.setup``) with ``AGENT_PROVIDER_MAX_REQUEST_BYTES`` over it.
+
+    The setting is a comma-separated list of ``provider=bytes`` (litellm's
+    provider name, e.g. ``bedrock=19000000``); 0 or less removes a provider's
+    limit. Read per call, like the other settings here; an entry that does
+    not parse is ignored, and logged the first time it is seen.
+    """
+    limits = dict(PROVIDER_MAX_REQUEST_BYTES)
+    raw = os.getenv("AGENT_PROVIDER_MAX_REQUEST_BYTES") or ""
+    for entry in filter(None, (e.strip() for e in raw.split(","))):
+        provider, _, value = (part.strip() for part in entry.partition("="))
+        try:
+            limit = int(value)
+        except ValueError:
+            limit = None
+        if not provider or limit is None:
+            # Read on every request; one warning per bad entry is enough.
+            if entry not in _bad_limit_entries_logged:
+                _bad_limit_entries_logged.add(entry)
+                logger.warning(
+                    "Invalid AGENT_PROVIDER_MAX_REQUEST_BYTES entry %r "
+                    "(expected provider=bytes); ignored",
+                    entry,
+                )
+        elif limit > 0:
+            limits[provider] = limit
+        else:
+            limits.pop(provider, None)
+    return limits
+
+
 def max_request_bytes(model: str) -> int | None:
     """The request body limit of ``model``'s provider
-    (``agentic.llm.setup.PROVIDER_MAX_REQUEST_BYTES``), or None for a
-    provider without one, or a model litellm cannot resolve."""
+    (``provider_max_request_bytes``), or None for a provider without one, or
+    a model litellm cannot resolve."""
     try:
         with _quiet_litellm():
             provider = get_llm_provider(model.replace("/responses/", "/", 1))[1]
     except Exception:
         return None
-    return PROVIDER_MAX_REQUEST_BYTES.get(provider)
+    return provider_max_request_bytes().get(provider)
+
+
+def request_byte_room(
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int | None:
+    """What the request body limit of ``model``'s provider
+    (``max_request_bytes``) leaves for inline images once the rest of the
+    request (its text, tool calls and tool schemas, as JSON) is counted; at
+    least 1 byte, so a request whose text alone fills the limit sheds every
+    image it may. None for a provider without a limit."""
+    limit = max_request_bytes(model)
+    if limit is None:
+        return None
+    sent = json.dumps(
+        {"messages": messages, "tools": tools}, ensure_ascii=False, default=str
+    ).encode()
+    return max(1, limit - (len(sent) - inline_image_bytes(messages)))
 
 
 def request_image_byte_budget(
@@ -667,18 +728,12 @@ def request_image_byte_budget(
 
     None for a provider without a request body limit: the configured budget
     (``max_inline_image_bytes()``) applies, as before. For a provider with
-    one (``max_request_bytes``), what is left of it once the rest of the
-    request (its text, tool calls and tool schemas, as JSON) is counted; at
-    most the configured budget while that is on, and at least 1 byte, so a
-    request whose text alone fills the limit sheds every image it may.
+    one, the room it leaves (``request_byte_room``), at most the configured
+    budget while that is on.
     """
-    limit = max_request_bytes(model)
-    if limit is None:
+    room = request_byte_room(model, messages, tools)
+    if room is None:
         return None
-    sent = json.dumps(
-        {"messages": messages, "tools": tools}, ensure_ascii=False, default=str
-    ).encode()
-    room = max(1, limit - (len(sent) - inline_image_bytes(messages)))
     configured = max_inline_image_bytes()
     return min(room, configured) if configured > 0 else room
 
@@ -725,6 +780,7 @@ def limit_inline_image_bytes(
     max_bytes: int | None = None,
     task_message: dict[str, Any] | None = None,
     max_images: int | None = None,
+    hard_max_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     """Replace the oldest images with a placeholder until the request's
     inline image data fits ``max_bytes`` and its images number at most
@@ -741,70 +797,146 @@ def limit_inline_image_bytes(
     image block, and removes remote ones too, because a provider's limit on
     images per request counts both.
 
-    Never touched: system messages, the run's request (``task_message``, see
-    ``_task_index``) and the newest user message, which holds the images the
-    model has just retrieved. If those alone exceed a limit the result is
-    still over it; that is logged, and the request goes out as is.
+    Not touched by those limits: system messages, the run's request
+    (``task_message``, see ``_task_index``) and the newest turn, which holds
+    the images the model has just retrieved: every user message after the
+    last assistant message (the image messages of all of a step's tool
+    calls), or the newest user message when there is none. If those
+    alone exceed a limit the result is still over it; that is logged, and the
+    request goes out as is.
+
+    Images go turn by turn, the oldest turn first. Within a turn each
+    message loses its last image first (a search returns its best match
+    first), the messages of one turn taking turns, so every result of a step
+    keeps its best pages. The order depends only on the messages, so on the
+    next step, with less room, a message keeps a part of what it kept before
+    and an image it did not show does not come back.
+
+    ``hard_max_bytes`` is a limit the provider enforces on the request, as
+    opposed to a budget of ours: a request over it is refused whatever it
+    holds, so its images are never left over it. When the protected messages
+    alone exceed it, the newest turn's images are replaced too, in the same
+    order, then the run's request's.
+    System messages are never touched. 0 or less, or None, means no such
+    limit.
 
     The input is not mutated. When nothing has to change, the same list object
     is returned.
     """
     budget = max_inline_image_bytes() if max_bytes is None else max_bytes
+    hard = hard_max_bytes if hard_max_bytes is not None and hard_max_bytes > 0 else 0
+    if hard and (budget <= 0 or hard < budget):
+        budget = hard
     cap = max_images_per_request() if max_images is None else max_images
     total = inline_image_bytes(messages) if budget > 0 else 0
     count = image_count(messages) if cap > 0 else 0
     if total <= max(budget, 0) and count <= max(cap, 0):
         return messages
 
-    protected = {i for i, m in enumerate(messages) if m.get("role") == "system"}
-    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    if user_indices:
-        protected.add(user_indices[-1])
     task_at = _task_index(messages, task_message)
+    newest = [i for i in _newest_turn(messages) if i != task_at]
+    protected = {i for i, m in enumerate(messages) if m.get("role") == "system"}
+    protected.update(newest)
     if task_at is not None:
         protected.add(task_at)
 
     result = list(messages)
-    changed = False
-    for i, msg in enumerate(messages):
+    copied: set[int] = set()
+
+    def replace(i: int, j: int, text: str) -> None:
+        if i not in copied:
+            result[i] = {**messages[i], "content": list(messages[i]["content"])}
+            copied.add(i)
+        result[i]["content"][j] = {"type": "text", "text": text}
+
+    unprotected = [i for i in range(len(messages)) if i not in protected]
+    for i, j in _shed_order(messages, unprotected):
         if total <= max(budget, 0) and count <= max(cap, 0):
             break
-        if i in protected or not isinstance(msg.get("content"), list):
-            continue
-        content: list[Any] = []
-        replaced = False
-        for item in msg["content"]:
-            size = _inline_image_len(item)
-            over_bytes = bool(size) and total > max(budget, 0)
-            over_count = _is_image_block(item) and count > max(cap, 0)
-            if over_bytes or over_count:
-                content.append({"type": "text", "text": IMAGE_REMOVED_PLACEHOLDER})
-                total -= size if budget > 0 else 0
-                count -= 1 if cap > 0 else 0
-                replaced = True
-            else:
-                content.append(item)
-        if replaced:
-            result[i] = {**msg, "content": content}
-            changed = True
+        item = messages[i]["content"][j]
+        size = _inline_image_len(item)
+        if (size and total > max(budget, 0)) or count > max(cap, 0):
+            replace(i, j, IMAGE_REMOVED_PLACEHOLDER)
+            total -= size if budget > 0 else 0
+            count -= 1 if cap > 0 else 0
+
+    # Over a limit the provider enforces, the protected images go too: the
+    # request could never be sent with them (see ``hard_max_bytes``).
+    last = [] if task_at is None else _shed_order(messages, [task_at])
+    for i, j in _shed_order(messages, newest) + last:
+        if not hard or total <= hard:
+            break
+        size = _inline_image_len(messages[i]["content"][j])
+        if size:
+            replace(i, j, IMAGE_REMOVED_PLACEHOLDER)
+            total -= size
+            count -= 1 if cap > 0 else 0
 
     if total > max(budget, 0):
         logger.warning(
             "inline_image_budget_exceeded bytes=%d budget=%d: the remaining "
             "images are in protected messages (system, the run's request, the "
-            "newest user message)",
+            "newest turn)",
             total,
             budget,
         )
     if count > max(cap, 0):
         logger.warning(
             "image_cap_exceeded images=%d cap=%d: the remaining images are in "
-            "protected messages (system, the run's request, the newest user "
-            "message)",
+            "protected messages (system, the run's request, the newest "
+            "turn)",
             count,
             cap,
         )
-    return result if changed else messages
+    return result if copied else messages
+
+
+def _newest_turn(messages: list[dict[str, Any]]) -> list[int]:
+    """Indices of the newest turn: the user messages after the last
+    assistant message (a tool result's images come in one), or the newest
+    user message when there is no assistant message or none after it."""
+    last_assistant = max(
+        (i for i, m in enumerate(messages) if m.get("role") == "assistant"),
+        default=None,
+    )
+    if last_assistant is not None:
+        turn = [
+            i
+            for i in range(last_assistant + 1, len(messages))
+            if messages[i].get("role") == "user"
+        ]
+        if turn:
+            return turn
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    return users[-1:]
+
+
+def _shed_order(
+    messages: list[dict[str, Any]], indices: list[int]
+) -> list[tuple[int, int]]:
+    """The image blocks of ``messages[i]`` for ``i`` in ``indices``, as
+    (message, block) positions, in the order the image limits remove them:
+    turn by turn (a turn starts at an assistant message), the oldest first;
+    within a turn by their place in their message counted from the first
+    image, the last place first, the later message first on a tie."""
+    turn_of: list[int] = []
+    turn = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant":
+            turn = i
+        turn_of.append(turn)
+    keyed = []
+    for i in indices:
+        content = messages[i].get("content")
+        if not isinstance(content, list):
+            continue
+        place = 0
+        for j, item in enumerate(content):
+            if _is_image_block(item):
+                keyed.append(((turn_of[i], -place, -i), (i, j)))
+                place += 1
+    keyed.sort(key=lambda entry: entry[0])
+    return [position for _, position in keyed]
 
 
 def thinking_budget(model: str, reasoning_kwargs: dict[str, Any] | None) -> int:

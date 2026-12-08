@@ -1676,6 +1676,175 @@ class TestInlineImageByteBudget:
         assert result[1] == task
         assert result[5] == messages[5]
 
+    def test_a_hard_limit_also_removes_protected_images(self):
+        """A limit the provider enforces is never left exceeded by images:
+        a request over it is refused, however often it is sent. The newest
+        message's images go after the older ones, its last image first; the
+        run's request after those; system messages never."""
+        task = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                _image_block(400_000, "TASK0"),
+            ],
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "sys"},
+                    _image_block(400_000, "SYS00"),
+                ],
+            },
+            task,
+            {"role": "assistant", "content": "let me look"},
+            {"role": "user", "content": [_image_block(400_000, "MID00")]},
+            {"role": "assistant", "content": "and more"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[image 1]"},
+                    _image_block(400_000, "NEW00"),
+                    {"type": "text", "text": "[image 2]"},
+                    _image_block(400_000, "NEW01"),
+                    {"type": "text", "text": "[image 3]"},
+                    _image_block(400_000, "NEW02"),
+                ],
+            },
+        ]
+        size = compaction.inline_image_bytes([messages[3]])
+
+        # Room for four images: the older image, then the newest message's
+        # last image go.
+        result = compaction.limit_inline_image_bytes(
+            messages, 4 * size, task_message=task, hard_max_bytes=4 * size
+        )
+        assert _image_tags(result) == ["SYS00", "TASK0", "NEW00", "NEW01"]
+        assert compaction.inline_image_bytes(result) <= 4 * size
+        # The image markers stay; the image is replaced in place, by the one
+        # note every removed image gets, which steers the model to a
+        # narrower search.
+        newest = result[5]["content"]
+        assert newest[4] == {"type": "text", "text": "[image 3]"}
+        assert newest[5]["text"] == compaction.IMAGE_REMOVED_PLACEHOLDER
+        assert "narrow the search" in compaction.IMAGE_REMOVED_PLACEHOLDER
+        assert result[3]["content"][0]["text"] == compaction.IMAGE_REMOVED_PLACEHOLDER
+
+        # Room for one: everything but the system message's image.
+        result = compaction.limit_inline_image_bytes(
+            messages, None, task_message=task, hard_max_bytes=size
+        )
+        assert _image_tags(result) == ["SYS00"]
+        assert result[0] == messages[0]
+
+        # A soft budget alone keeps the protected images, as before.
+        result = compaction.limit_inline_image_bytes(messages, size, task_message=task)
+        assert _image_tags(result) == ["SYS00", "TASK0", "NEW00", "NEW01", "NEW02"]
+
+    @staticmethod
+    def _search_step(pages: dict[str, int], step: int) -> list[dict]:
+        """One step: an assistant message calling a search per entry of
+        ``pages`` (name -> page count), the tool messages, then each call's
+        image message, as the loop builds them."""
+        from agentic.agent.agent import _build_tool_message
+
+        calls = [f"call_{step}_{name}" for name in pages]
+        out: list[dict] = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call,
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{}"},
+                    }
+                    for call in calls
+                ],
+            }
+        ]
+        images = []
+        for call, (name, n) in zip(calls, pages.items(), strict=True):
+            result = [{"type": "text", "text": f"results {name}"}] + [
+                _image_block(100_000, f"{name}{p:04d}") for p in range(n)
+            ]
+            tool_msg, user_msg = _build_tool_message(call, result, "search")
+            out.append(tool_msg)
+            if user_msg:
+                images.append(user_msg)
+        return out + images
+
+    def _pages(self, n: int) -> int:
+        return n * compaction.inline_image_bytes(
+            [{"role": "user", "content": [_image_block(100_000, "X0000")]}]
+        )
+
+    def test_kept_pages_do_not_flip_between_steps(self):
+        """A result shed from its end on the step that retrieved it keeps
+        losing pages from its end on the next steps: the model never loses a
+        page it just saw to one it never saw."""
+        task = {"role": "user", "content": "question"}
+        step1 = [{"role": "system", "content": "sys"}, task]
+        step1 += self._search_step({"A": 20}, 1)
+        hard = self._pages(14)
+        first = compaction.limit_inline_image_bytes(
+            step1, hard, task_message=task, hard_max_bytes=hard
+        )
+        assert _image_tags(first) == [f"A{p:04d}" for p in range(14)]
+
+        step2 = step1 + self._search_step({"B": 2}, 2)
+        second = compaction.limit_inline_image_bytes(
+            step2, hard, task_message=task, hard_max_bytes=hard
+        )
+        assert _image_tags(second) == [f"A{p:04d}" for p in range(12)] + [
+            "B0000",
+            "B0001",
+        ]
+        # What replaced an image on the first step reads the same on the
+        # second, so the prompt cache still matches up to the newly removed.
+        a_at = len(step1) - 1
+        for before, after in zip(
+            first[a_at]["content"], second[a_at]["content"], strict=True
+        ):
+            if before.get("type") == "text":
+                assert after == before
+
+        # The same with a message the loop injects after the images (a
+        # budget warning): the images are still the newest turn's.
+        injected = {"role": "user", "content": "BUDGET WARNING", "_injected": True}
+        with_warning = compaction.limit_inline_image_bytes(
+            [*step1, injected], hard, task_message=task, hard_max_bytes=hard
+        )
+        assert _image_tags(with_warning) == [f"A{p:04d}" for p in range(14)]
+
+    def test_parallel_results_are_shed_together(self):
+        """The image messages of one step's parallel tool calls are one turn:
+        each keeps its best pages, and none is protected over the other."""
+        task = {"role": "user", "content": "question"}
+        step1 = [{"role": "system", "content": "sys"}, task]
+        step1 += self._search_step({"P": 10, "Q": 10}, 1)
+        hard = self._pages(14)
+        first = compaction.limit_inline_image_bytes(
+            step1, hard, task_message=task, hard_max_bytes=hard
+        )
+        expected = [f"P{p:04d}" for p in range(7)] + [f"Q{p:04d}" for p in range(7)]
+        assert _image_tags(first) == expected
+
+        # A soft budget leaves the whole newest turn alone.
+        assert compaction.limit_inline_image_bytes(step1, 1, task_message=task) is step1
+
+        # Next step: what each result keeps is a part of what it kept.
+        step2 = step1 + self._search_step({"R": 1}, 2)
+        second = compaction.limit_inline_image_bytes(
+            step2, hard, task_message=task, hard_max_bytes=hard
+        )
+        kept = _image_tags(second)
+        assert len(kept) == 14 and "R0000" in kept
+        assert set(kept) - {"R0000"} <= set(expected)
+        assert kept == [f"P{p:04d}" for p in range(7)] + [
+            f"Q{p:04d}" for p in range(6)
+        ] + ["R0000"]
+
     def test_remote_urls_are_neither_counted_nor_removed(self):
         remote = {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}
         messages = [
@@ -1804,9 +1973,10 @@ class TestImageCap:
         ]
         assert compaction.image_count(messages) == 3
         result = compaction.limit_inline_image_bytes(messages, max_images=2)
+        # The older message loses its last image: a search's first is its best.
         assert result[2]["content"] == [
+            remote(0),
             {"type": "text", "text": compaction.IMAGE_REMOVED_PLACEHOLDER},
-            remote(1),
         ]
         assert result[4] == messages[4]
 

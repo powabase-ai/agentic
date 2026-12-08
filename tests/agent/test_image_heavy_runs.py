@@ -517,6 +517,7 @@ class _LimitedProvider(_Provider):
         max_bytes: int | None = None,
         max_images: int | None = None,
         then_refuse_all: bool = False,
+        too_large=lambda: _bad_request(_TOO_LARGE),
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -524,6 +525,7 @@ class _LimitedProvider(_Provider):
         self._max_bytes = max_bytes
         self._max_images = max_images
         self._then_refuse_all = then_refuse_all
+        self._too_large = too_large
 
     def __call__(self, **kwargs):
         messages = kwargs["messages"]
@@ -537,7 +539,7 @@ class _LimitedProvider(_Provider):
         )
         if too_large or too_many or (self._then_refuse_all and self.refused):
             self.refused.append(messages)
-            raise _bad_request(_MANY_IMAGES if too_many else _TOO_LARGE)
+            raise _bad_request(_MANY_IMAGES) if too_many else self._too_large()
         return super().__call__(**kwargs)
 
 
@@ -613,6 +615,125 @@ class TestRequestRefusedForItsSize:
 
         assert output.status.is_success()
         assert len(provider.refused) == 1
+
+
+# Lyceum's answer to a body over its 16 MiB limit, as litellm raises it
+# (measured 2026-12-08): a BadRequestError whose status_code is 413 when
+# litellm built it from the response, 400 otherwise.
+_LYCEUM_TOO_LARGE = (
+    "LyceumException - Error code: 413 - {'error': {'message': 'request body "
+    "too large', 'type': 'request_entity_too_large_error', 'param': None}}"
+)
+
+
+def _lyceum_413(with_response: bool) -> Exception:
+    import httpx
+    from litellm.exceptions import BadRequestError
+
+    response = httpx.Response(
+        413, request=httpx.Request("POST", "https://lyceum.test/chat/completions")
+    )
+    return BadRequestError(
+        message=_LYCEUM_TOO_LARGE,
+        model=_MODEL,
+        llm_provider="lyceum",
+        **({"response": response} if with_response else {}),
+    )
+
+
+def _pages_tool(pages_on_call: dict[int, int]) -> BuiltinTool:
+    """A search whose call ``i`` returns ``pages_on_call.get(i, 0)`` page
+    images in one result, after a line of text."""
+
+    def handler(args, ctx):
+        i = int(args["i"])
+        n = pages_on_call.get(i, 0)
+        return [
+            {"type": "text", "text": f"[search {i}] {n} pages"},
+            *[
+                {"type": "image_url", "image_url": {"url": _page_image_url(p)}}
+                for p in range(n)
+            ],
+        ]
+
+    return BuiltinTool(
+        name="knowledge_search",
+        description="Search the knowledge base",
+        input_schema={"type": "object", "properties": {"i": {"type": "integer"}}},
+        handler=handler,
+    )
+
+
+class TestOneResultOverTheLimit:
+    """The newest tool result alone carries more image bytes than the
+    provider takes. Its images are the ones the guard otherwise never
+    removes, so the request went out unchanged, the refusal was not retried
+    with fewer images (halving the budget removed nothing), and the run
+    failed in compaction and truncation, which re-sent the same images."""
+
+    @pytest.mark.parametrize("with_response", [True, False])
+    def test_a_413_is_retried_with_fewer_of_the_newest_images(self, with_response):
+        # Search 0 returns text only; search 1 returns 10 pages of ~300 KB.
+        provider = _LimitedProvider(
+            max_bytes=2_000_000,
+            searches=2,
+            too_large=lambda: _lyceum_413(with_response),
+        )
+        output, events = _run(provider, tool=_pages_tool({1: 10}), max_steps=6)
+
+        assert output.status.is_success(), output.error
+        assert len(provider.refused) == 1
+        assert len(_image_tags(provider.refused[0])) == 10
+        assert not provider.compaction_calls
+        kinds = [e["type"] for e in events]
+        assert "reactive_compact" not in kinds
+        tightened = [e for e in events if e["type"] == "image_limit_tightened"]
+        assert [e["reason"] for e in tightened] == ["request_too_large"]
+        retry = provider.agent_calls[-1]
+        assert compaction.inline_image_bytes(retry) <= tightened[0]["max_bytes"]
+        # The search's best matches, its first pages, are the ones kept.
+        kept = _image_tags(retry)
+        assert kept and kept == [f"IMG{p:02d}" for p in range(len(kept))]
+        assert _has_question(retry)
+        # The history keeps every image.
+        assert len(_image_tags(output.messages)) == 10
+
+    def test_parallel_results_keep_their_best_pages_alike(self):
+        # Two searches in one step, 10 pages each. Both results are the
+        # newest turn: the retry trims each from its end, so neither loses
+        # its best pages to the other.
+        class _Parallel(_LimitedProvider):
+            def __call__(self, **kwargs):
+                response = super().__call__(**kwargs)
+                if self._issued == 1 and len(self.agent_calls) == 1:
+                    calls = [
+                        _tool_call(i, None).choices[0].message.tool_calls[0]
+                        for i in (1, 2)
+                    ]
+                    response.choices[0].message.tool_calls = calls
+                    self._issued = 2
+                return response
+
+        provider = _Parallel(
+            max_bytes=4_000_000,
+            searches=2,
+            too_large=lambda: _lyceum_413(True),
+        )
+        output, events = _run(provider, tool=_pages_tool({1: 10, 2: 10}), max_steps=6)
+
+        assert output.status.is_success(), output.error
+        assert len(provider.refused) == 1
+        assert len(_image_tags(provider.refused[0])) == 20
+        retry = provider.agent_calls[-1]
+        assert compaction.inline_image_bytes(retry) <= 3_100_000
+        per_message = [
+            _image_tags([m]) for m in retry if isinstance(m.get("content"), list)
+        ]
+        per_message = [tags for tags in per_message if tags]
+        assert len(per_message) == 2
+        first, second = per_message
+        assert first == second == [f"IMG{p:02d}" for p in range(len(first))]
+        assert len(first) >= 4
 
 
 class TestImageCap:

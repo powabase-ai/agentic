@@ -122,6 +122,76 @@ def test_the_limit_holds_with_the_configured_guard_off(monkeypatch):
     assert 14_999_000 < budget <= 15_000_000
 
 
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        ("bedrock=19000000", {"lyceum": 15_000_000, "bedrock": 19_000_000}),
+        (" lyceum = 12000000 ", {"lyceum": 12_000_000}),
+        ("lyceum=0", {}),
+        (
+            "bedrock=19000000,nonsense,x=y,=5",
+            {"lyceum": 15_000_000, "bedrock": 19_000_000},
+        ),
+        ("", {"lyceum": 15_000_000}),
+    ],
+)
+def test_the_request_limits_can_be_set_per_process(monkeypatch, setting, expected):
+    monkeypatch.setenv("AGENT_PROVIDER_MAX_REQUEST_BYTES", setting)
+    assert compaction.provider_max_request_bytes() == expected
+    assert max_request_bytes(KIMI) == expected.get("lyceum")
+    # The defaults themselves are never changed.
+    assert dict(PROVIDER_MAX_REQUEST_BYTES) == {"lyceum": 15_000_000}
+
+
+def test_a_bad_entry_is_logged_once(monkeypatch, caplog):
+    """The setting is read on every request; a typo is reported once."""
+    monkeypatch.setattr(compaction, "_bad_limit_entries_logged", set())
+    monkeypatch.setenv("AGENT_PROVIDER_MAX_REQUEST_BYTES", "bedrock=19MB")
+    with caplog.at_level("WARNING", logger="agentic.agent.compaction"):
+        for _ in range(3):
+            assert compaction.provider_max_request_bytes() == {"lyceum": 15_000_000}
+    warnings = [r for r in caplog.records if "AGENT_PROVIDER_MAX" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "bedrock=19MB" in warnings[0].getMessage()
+
+
+def test_a_limit_set_for_another_provider_is_enforced(monkeypatch):
+    """With a limit set, a provider gets the same up-front guard as Lyceum."""
+    from agentic.agent.agent import _within_image_budget
+
+    monkeypatch.setenv("AGENT_PROVIDER_MAX_REQUEST_BYTES", "openai=3000000")
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "looking"},
+        {"role": "user", "content": [_image(1_000_000) for _ in range(5)]},
+    ]
+    limited = _within_image_budget(messages, messages[0], model="gpt-5.4")
+    assert inline_image_bytes(limited) <= 3_000_000
+    assert _within_image_budget(messages, None) is messages  # no model, no limit
+
+
+def test_the_configured_budget_stays_soft_on_a_limited_provider(monkeypatch):
+    """``AGENT_MAX_INLINE_IMAGE_BYTES`` below the provider's limit trims older
+    images but leaves the newest turn's, as on any provider; only the
+    provider's own limit removes those."""
+    from agentic.agent.agent import _within_image_budget
+
+    monkeypatch.setenv("AGENT_MAX_INLINE_IMAGE_BYTES", "2000000")
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "looking"},
+        {"role": "user", "content": [_image(1_000_000) for _ in range(5)]},
+    ]
+    assert _within_image_budget(messages, messages[0], model=KIMI) is messages
+
+    over = [
+        *messages[:2],
+        {"role": "user", "content": [_image(1_000_000) for _ in range(16)]},
+    ]
+    limited = _within_image_budget(over, over[0], model=KIMI)
+    assert 14_000_000 <= inline_image_bytes(limited) <= 15_000_000
+
+
 def test_other_providers_keep_the_default():
     assert DEFAULT_MAX_INLINE_IMAGE_BYTES == 20_000_000
     assert compaction.max_inline_image_bytes() == 20_000_000

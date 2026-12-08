@@ -132,9 +132,14 @@ OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset(OPENAI_LIKE_PROVIDER_KEY_ENVS)
 # by default (agentic.agent.compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES). The
 # guard then keeps the request's images within what is left of this limit
 # after the rest of the request. A provider not listed keeps the default.
+# ``AGENT_PROVIDER_MAX_REQUEST_BYTES`` adds or changes limits per process
+# (agentic.agent.compaction.provider_max_request_bytes).
 #
-# Lyceum: a 16 MB request body passed and an 18 MB one got HTTP 413 (measured
-# 2026-12-06); 15 MB leaves a margin.
+# Lyceum: the limit is 16 MiB of request body. A body of 16,777,216 bytes
+# passed and one of 16,777,217 got HTTP 413 (measured 2026-12-08); an
+# over-limit body is sometimes refused by a reset connection instead, which
+# litellm reports as "Connection error.". 15 MB leaves a margin of about
+# 1.7 MB.
 PROVIDER_MAX_REQUEST_BYTES: Mapping[str, int] = MappingProxyType(
     {
         LYCEUM_PROVIDER: 15_000_000,
