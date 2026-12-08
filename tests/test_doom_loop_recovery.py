@@ -7,8 +7,10 @@ string) used to fail the run on the spot, losing its work. Now:
   clears the repeat window, emits ``doom_loop_warning`` and lets the run go on;
 - a second detection in the same run makes the next step the final, tool-less
   answer step (the same mechanism as the ``max_steps`` last step);
-- only when that final step produces no answer does the run fail, with the
-  "Doom loop detected" error.
+- a run that has had a warning and ends without an answer fails with the
+  "Doom loop detected" error: on that forced final step, and also on the
+  ``max_steps`` or budget last step that ends the run before a second
+  detection.
 
 The loop runs in ``run()`` only (``arun``/``stream``/``astream`` make a
 single, tool-less LLM call). Within ``run()`` the response is either read from

@@ -1898,8 +1898,8 @@ class Agent:
                 # instead of failed: the first time, a notice on the repeated
                 # call's result tells the model so; the second time, the next
                 # step is the final, tool-less answer step (as on the
-                # max_steps last step). Only a final step that produces no
-                # answer fails the run (after the loop). The notice goes on the
+                # max_steps last step). A run that has had a warning and
+                # ends without an answer fails (after the loop). The notice goes on the
                 # tool result rather than in a message of its own: it is new
                 # in this step (no cached prefix or thinking signature covers
                 # it), and it needs no role a provider might refuse mid-run.
@@ -1915,6 +1915,9 @@ class Agent:
                     context.emit_event(
                         {
                             "type": "doom_loop_warning",
+                            # A sub-agent shares its parent's on_event; the
+                            # id says which run warned.
+                            "execution_id": context.execution_id,
                             "step": step,
                             "tool_name": repeated_tool,
                             "repeats": 3,
@@ -2021,17 +2024,26 @@ class Agent:
             if content != assistant_msg.content:
                 working_messages[-1] = {**working_messages[-1], "content": content}
 
-            # The repeated-call guard forced this final step and it produced
-            # no answer either: the run fails as the guard used to fail it.
-            if doom_loop_final_step and not content:
+            # The repeated-call guard warned in this run and the run ends
+            # without an answer: the run fails as the guard used to fail it.
+            # That covers the final step the guard forced (second detection),
+            # and also a run that ends after the first detection on the
+            # max_steps or budget last step (a small max_steps ends it before
+            # a second detection can), or on a step that answers nothing. A
+            # stuck run must not come back COMPLETED with no content.
+            if doom_loop_detections and not content:
                 return AgentOutput(
                     execution_id=context.execution_id,
                     status=ExecutionStatus.FAILED,
                     started_at=started_at,
                     completed_at=datetime.now(),
                     error=(
-                        "Doom loop detected: 3 identical tool calls in a row, "
-                        "twice, and the final answer step produced no answer"
+                        "Doom loop detected: 3 identical tool calls in a row"
+                        + (
+                            ", twice, and the final answer step produced no answer"
+                            if doom_loop_final_step
+                            else ", and the run ended without an answer"
+                        )
                     ),
                     messages=working_messages,
                     usage=total_usage,
@@ -2546,9 +2558,24 @@ class Agent:
             # tool, which a permissive tool would answer with the same
             # unhelpful result every time. AGENT_TOOL_ARGUMENT_CHECK=false
             # turns this off.
+            # Because it runs after the hooks, an approval hook may ask a
+            # person to approve a call that is then refused here, and the
+            # approved tool does not run. That order is deliberate: checking
+            # first would refuse calls a hook's modified_input would repair.
             if argument_check_enabled():
-                names = parameter_names(tool_def.input_schema)
-                if invalid_json is not None and names:
+                schema = tool_def.input_schema
+                # Invalid JSON is refused only when the schema requires a
+                # key: an all-optional tool runs with {} as it did before.
+                required = schema.get("required") if isinstance(schema, dict) else None
+                required_keys = (
+                    [k for k in required if isinstance(k, str)]
+                    if isinstance(required, list)
+                    else []
+                )
+                if invalid_json is not None and required_keys:
+                    names = parameter_names(schema) or ", ".join(
+                        f"{name} (required)" for name in required_keys
+                    )
                     problem = (
                         f"Error: the arguments are not valid JSON ({invalid_json}). "
                         f"Send a JSON object with: {names}."

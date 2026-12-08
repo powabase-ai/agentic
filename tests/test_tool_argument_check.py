@@ -12,11 +12,13 @@ works today, so it is conservative:
   property, whatever ``additionalProperties`` says (servers that publish
   ``additionalProperties: false`` commonly strip unknown keys instead of
   refusing them), unless the schema explicitly allows extras;
-- arguments that are not valid JSON are reported as such;
+- arguments that are not valid JSON are reported as such when the schema
+  requires a key (an all-optional tool runs with ``{}`` as before);
 - a schema without ``properties`` is checked for ``required`` only.
 
 It runs on the arguments the tool will receive, after PreToolUse hooks, and
-``AGENT_TOOL_ARGUMENT_CHECK=false`` (or ``0``) turns it off.
+``AGENT_TOOL_ARGUMENT_CHECK`` set to ``false``, ``0``, ``off`` or ``no`` turns
+it off.
 """
 
 from __future__ import annotations

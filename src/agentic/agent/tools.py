@@ -44,9 +44,10 @@ _EXTRA_KEY_KEYWORDS = (
 def argument_check_enabled() -> bool:
     """Whether the agent loop checks tool-call arguments against the tool's
     schema (``check_arguments``). On unless ``AGENT_TOOL_ARGUMENT_CHECK`` is
-    ``false`` or ``0``; read per call, like the loop's other AGENT_* settings."""
+    ``false``, ``0``, ``off`` or ``no`` (any case); read per call, like the
+    loop's other AGENT_* settings."""
     value = os.getenv("AGENT_TOOL_ARGUMENT_CHECK", "true").strip().lower()
-    return value not in ("false", "0")
+    return value not in ("false", "0", "off", "no")
 
 
 def parameter_names(schema: Any) -> str | None:
@@ -67,8 +68,11 @@ def parameter_names(schema: Any) -> str | None:
 def check_arguments(schema: Any, arguments: Any) -> str | None:
     """Why ``arguments`` clearly do not fit a tool's JSON ``schema``, or None.
 
-    Conservative on purpose: no call that works today is refused. A key in
-    ``required`` that is missing is reported. Unknown keys (not in
+    Conservative on purpose: only calls that cannot be what the tool
+    expects are refused. A key in ``required`` that is missing is reported
+    (so a schema that lists every key in ``required``, as strict-mode
+    schemas do, refuses a call without one of them even when the handler
+    would accept it). Unknown keys (not in
     ``properties``) are reported only when none of the provided keys is a
     known property, also under ``additionalProperties: false`` (servers that
     publish it commonly strip unknown keys rather than refuse them), and not
