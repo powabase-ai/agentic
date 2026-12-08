@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.11.0](https://github.com/powabase-ai/agentic/compare/v0.10.0...v0.11.0) (2026-12-08)
+
+
+### Features
+
+* recover from repeated identical tool calls and check tool arguments against their schema ([#59](https://github.com/powabase-ai/agentic/issues/59)) ([2d36e80](https://github.com/powabase-ai/agentic/commit/2d36e80c7b8de535a49c10f1b98ffe99862f298c))
+
+
+### Bug Fixes
+
+* mark where each image was when a multimodal tool result is split ([#60](https://github.com/powabase-ai/agentic/issues/60)) ([6146ebf](https://github.com/powabase-ai/agentic/commit/6146ebf45f58ec9f36403edac19c178daf3083ce))
+
 ## [0.10.0](https://github.com/powabase-ai/agentic/compare/v0.9.0...v0.10.0) (2026-12-07)
 
 
