@@ -82,9 +82,79 @@ def _answer(content):
     )
 
 
-def _run_one_call(schema, arguments, *, hooks=None, tool_cls=BuiltinTool):
+def _streamed_tool_call(name, arguments):
+    """The same call assembled from a stream, the raw argument string split
+    across chunks as a provider sends it (also when it is not valid JSON)."""
+    from tests.fixtures.streams import (
+        FakeChoice,
+        FakeChunk,
+        FakeDelta,
+        FakeFunction,
+        FakeToolCallDelta,
+        fake_stream,
+        finish_chunk,
+        role_chunk,
+        usage_chunk,
+    )
+
+    def delta(**function):
+        return FakeChunk(
+            choices=[
+                FakeChoice(
+                    delta=FakeDelta(
+                        tool_calls=[
+                            FakeToolCallDelta(
+                                index=0,
+                                id="call_1" if "name" in function else None,
+                                function=FakeFunction(**function),
+                            )
+                        ]
+                    )
+                )
+            ]
+        )
+
+    middle = len(arguments) // 2
+    return fake_stream(
+        role_chunk(),
+        delta(name=name, arguments=""),
+        delta(arguments=arguments[:middle]),
+        delta(arguments=arguments[middle:]),
+        finish_chunk("tool_calls"),
+        usage_chunk(prompt_tokens=10, completion_tokens=5),
+    )
+
+
+def _streamed_answer(content):
+    from tests.fixtures.streams import (
+        content_chunks,
+        fake_stream,
+        finish_chunk,
+        role_chunk,
+        usage_chunk,
+    )
+
+    return fake_stream(
+        role_chunk(),
+        *content_chunks(content, fragments=2),
+        finish_chunk("stop"),
+        usage_chunk(prompt_tokens=10, completion_tokens=5),
+    )
+
+
+@pytest.fixture(params=["plain", "streaming"])
+def mode(request, monkeypatch):
+    """Run a scenario on the plain-response and the streamed path."""
+    if request.param == "streaming":
+        monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "true")
+    return request.param
+
+
+def _run_one_call(schema, arguments, *, hooks=None, tool_cls=BuiltinTool, mode="plain"):
     """Run one tool call through Agent.run; return (handler calls, output,
-    the tool message the model was sent next)."""
+    the tool message the model was sent next). ``mode="streaming"`` sends the
+    responses as streams (the caller sets AGENT_LLM_STREAMING_ENABLED, as the
+    ``mode`` fixture does)."""
     calls: list = []
     tool = tool_cls(
         name="search",
@@ -93,10 +163,14 @@ def _run_one_call(schema, arguments, *, hooks=None, tool_cls=BuiltinTool):
         handler=lambda args, ctx: calls.append(args) or "found it",
     )
     with patch("agentic.agent.agent.litellm") as mock_litellm:
-        mock_litellm.completion.side_effect = [
-            _tool_call("search", arguments),
-            _answer("Done."),
-        ]
+        if mode == "streaming":
+            responses = [
+                _streamed_tool_call("search", arguments),
+                _streamed_answer("Done."),
+            ]
+        else:
+            responses = [_tool_call("search", arguments), _answer("Done.")]
+        mock_litellm.completion.side_effect = responses
         agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
         output = agent.run("Find it", tools={"search": tool}, hooks=hooks)
         second = mock_litellm.completion.call_args_list[1]
@@ -120,8 +194,15 @@ def _hook_response(body):
 
 
 class TestThroughTheLoop:
-    def test_unknown_keys_only_returns_an_error_naming_valid_params(self):
-        calls, output, tool_msg = _run_one_call(SEARCH_SCHEMA, '{"query_string": "x"}')
+    """Each case on the plain-response and the streamed path, except invalid
+    JSON: a stream whose tool-call arguments do not parse is treated as
+    truncated before any tool runs (``StreamTruncationError``), so invalid
+    JSON reaches the check only on the plain path."""
+
+    def test_unknown_keys_only_returns_an_error_naming_valid_params(self, mode):
+        calls, output, tool_msg = _run_one_call(
+            SEARCH_SCHEMA, '{"query_string": "x"}', mode=mode
+        )
 
         assert calls == []  # the tool was not invoked
         assert output.status.is_success()
@@ -131,15 +212,19 @@ class TestThroughTheLoop:
         assert "query" in content and "limit" in content
         assert output.tool_calls[0].result == content
 
-    def test_garbled_key_is_rejected(self):
+    def test_garbled_key_is_rejected(self, mode):
         # A key with a stray quote/backslash the model produced.
-        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA, '{"query\\"": "x"}')
+        calls, _, tool_msg = _run_one_call(
+            SEARCH_SCHEMA, '{"query\\"": "x"}', mode=mode
+        )
 
         assert calls == []
         assert tool_msg["content"].startswith("Error:")
 
-    def test_missing_required_key_returns_an_error(self):
-        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA_REQUIRED, '{"limit": 5}')
+    def test_missing_required_key_returns_an_error(self, mode):
+        calls, _, tool_msg = _run_one_call(
+            SEARCH_SCHEMA_REQUIRED, '{"limit": 5}', mode=mode
+        )
 
         assert calls == []
         content = tool_msg["content"]
@@ -147,8 +232,8 @@ class TestThroughTheLoop:
         assert "missing required" in content
         assert "query" in content
 
-    def test_empty_arguments_with_a_required_key_are_rejected(self):
-        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA_REQUIRED, "{}")
+    def test_empty_arguments_with_a_required_key_are_rejected(self, mode):
+        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA_REQUIRED, "{}", mode=mode)
 
         assert calls == []
         assert "missing required" in tool_msg["content"]
@@ -179,9 +264,9 @@ class TestThroughTheLoop:
         assert calls == [{}]
         assert tool_msg["content"] == "found it"
 
-    def test_valid_call_with_extra_keys_allowed_by_the_schema_runs(self):
+    def test_valid_call_with_extra_keys_allowed_by_the_schema_runs(self, mode):
         calls, output, tool_msg = _run_one_call(
-            SEARCH_SCHEMA_REQUIRED, '{"query": "x", "verbose": true}'
+            SEARCH_SCHEMA_REQUIRED, '{"query": "x", "verbose": true}', mode=mode
         )
 
         assert calls == [{"query": "x", "verbose": True}]
@@ -189,29 +274,55 @@ class TestThroughTheLoop:
         assert output.status.is_success()
 
     def test_extra_key_next_to_a_known_one_runs_even_when_extras_are_forbidden(
-        self,
+        self, mode
     ):
         # Servers that publish additionalProperties: false often strip unknown
         # keys rather than refuse them, so such a call works today and must
         # keep working, unchanged.
         schema = {**SEARCH_SCHEMA_REQUIRED, "additionalProperties": False}
-        calls, _, tool_msg = _run_one_call(schema, '{"query": "x", "verbose": true}')
+        calls, _, tool_msg = _run_one_call(
+            schema, '{"query": "x", "verbose": true}', mode=mode
+        )
 
         assert calls == [{"query": "x", "verbose": True}]
         assert tool_msg["content"] == "found it"
 
-    def test_unknown_only_is_rejected_when_extras_are_forbidden(self):
+    def test_unknown_only_is_rejected_when_extras_are_forbidden(self, mode):
         schema = {**SEARCH_SCHEMA, "additionalProperties": False}
-        calls, _, tool_msg = _run_one_call(schema, '{"verbose": true}')
+        calls, _, tool_msg = _run_one_call(schema, '{"verbose": true}', mode=mode)
 
         assert calls == []
         assert "verbose" in tool_msg["content"]
 
-    def test_empty_arguments_without_required_keys_run(self):
-        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA, "{}")
+    def test_empty_arguments_without_required_keys_run(self, mode):
+        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA, "{}", mode=mode)
 
         assert calls == [{}]
         assert tool_msg["content"] == "found it"
+
+    def test_invalid_json_without_required_keys_keeps_todays_behaviour(self):
+        # Properties but no `required`: an all-optional tool runs with {} as
+        # it did before the check, whatever the JSON looked like.
+        calls, _, tool_msg = _run_one_call(SEARCH_SCHEMA, '{"query": ')
+
+        assert calls == [{}]
+        assert tool_msg["content"] == "found it"
+
+    def test_invalid_json_with_an_empty_required_list_keeps_todays_behaviour(self):
+        schema = {**SEARCH_SCHEMA, "required": []}
+        calls, _, tool_msg = _run_one_call(schema, '{"query": ')
+
+        assert calls == [{}]
+        assert tool_msg["content"] == "found it"
+
+    def test_invalid_json_with_required_but_no_properties_is_reported(self):
+        schema = {"type": "object", "required": ["query"]}
+        calls, _, tool_msg = _run_one_call(schema, '{"query": ')
+
+        assert calls == []
+        content = tool_msg["content"]
+        assert content.startswith("Error: the arguments are not valid JSON (")
+        assert "query" in content
 
 
 class TestAfterPreToolUseHooks:
@@ -266,7 +377,9 @@ class TestAfterPreToolUseHooks:
 
 
 class TestKillSwitch:
-    @pytest.mark.parametrize("value", ["false", "0", "FALSE"])
+    @pytest.mark.parametrize(
+        "value", ["false", "0", "off", "no", "FALSE", "Off", "NO", " false "]
+    )
     def test_disabled_runs_every_call_as_before(self, monkeypatch, value):
         monkeypatch.setenv("AGENT_TOOL_ARGUMENT_CHECK", value)
 
@@ -277,7 +390,7 @@ class TestKillSwitch:
         calls, _, _ = _run_one_call(SEARCH_SCHEMA_REQUIRED, '{"query": ')
         assert calls == [{}]
 
-    @pytest.mark.parametrize("value", [None, "true", "1", ""])
+    @pytest.mark.parametrize("value", [None, "true", "1", "", "on", "yes", "TRUE"])
     def test_enabled_by_default(self, monkeypatch, value):
         if value is None:
             monkeypatch.delenv("AGENT_TOOL_ARGUMENT_CHECK", raising=False)
@@ -341,12 +454,22 @@ class TestCheckArguments:
         assert check_arguments({**SEARCH_SCHEMA, **extras}, {"x_other": "y"}) is None
 
     @pytest.mark.parametrize(
-        "keyword", ["anyOf", "oneOf", "allOf", "dependencies", "dependentSchemas"]
+        "keyword",
+        [
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "dependencies",
+            "dependentSchemas",
+            "unevaluatedProperties",
+        ],
     )
     def test_unknown_check_skipped_for_composed_schemas(self, keyword):
         value = (
             [{"properties": {"other": {"type": "string"}}}]
             if keyword.endswith("Of")
+            else {"type": "string"}
+            if keyword == "unevaluatedProperties"
             else {"query": {"properties": {"other": {"type": "string"}}}}
         )
         schema = {**SEARCH_SCHEMA, keyword: value}

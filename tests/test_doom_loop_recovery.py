@@ -25,7 +25,7 @@ import pytest
 
 from agentic import Agent
 from agentic.agent.tools import BuiltinTool
-from agentic.execution.context import ExecutionContext
+from agentic.execution.context import ExecutionContext, TokenBudget
 
 SEARCH_ARGS = '{"q": "same"}'
 
@@ -173,6 +173,8 @@ class TestFirstDetectionWarns:
         assert warnings[0]["step"] == 3
         assert warnings[0]["detection"] == 1
         assert warnings[0]["forced_final_answer"] is False
+        # Which run warned: a sub-agent shares its parent's on_event.
+        assert warnings[0]["execution_id"] == ctx.execution_id
         # Delivered to the caller's on_event too, not only collected.
         assert _warnings(seen) == warnings
 
@@ -365,6 +367,115 @@ class TestFinalStepWithoutAnswerFails:
 
         assert output.status.is_success()
         assert not _warnings(output.events)
+
+
+DOOM_LOOP_ERROR = "Doom loop detected: 3 identical tool calls in a row"
+
+
+class TestRunEndingAfterAWarningWithoutAnswerFails:
+    """After a first detection, a run that ends without an answer fails.
+
+    The first detection is at step 3. With a small ``max_steps`` (4 to 6) or
+    a token budget that runs out, the run ends on the ordinary last step
+    before a second detection can force one. A model still stuck there
+    answers nothing (its tool call on the last step is dropped); that run
+    must fail as the guard used to fail it, not complete without content.
+    """
+
+    @pytest.mark.parametrize("max_steps", [4, 5])
+    @patch("agentic.agent.agent.litellm")
+    def test_max_steps_last_step_with_a_tool_call_fails(
+        self, mock_litellm, mode, max_steps
+    ):
+        mock_litellm.completion.side_effect = [
+            _tool_call(mode) for _ in range(max_steps)
+        ]
+        calls: list = []
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run(
+            "Find it", tools={"search": _search_tool(calls)}, max_steps=max_steps
+        )
+
+        assert output.status.value == "failed"
+        assert output.error.startswith(DOOM_LOOP_ERROR)
+        assert output.content is None
+        assert output.steps == max_steps
+        assert len(calls) == max_steps - 1  # the last step's call is not run
+        assert len(_warnings(output.events)) == 1
+
+    @patch("agentic.agent.agent.litellm")
+    def test_max_steps_last_step_with_an_empty_answer_fails(self, mock_litellm, mode):
+        mock_litellm.completion.side_effect = [
+            *[_tool_call(mode) for _ in range(3)],
+            _answer(mode, ""),
+        ]
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run("Find it", tools={"search": _search_tool([])}, max_steps=4)
+
+        assert output.status.value == "failed"
+        assert output.error.startswith(DOOM_LOOP_ERROR)
+
+    @patch("agentic.agent.agent.litellm")
+    def test_max_steps_last_step_with_an_answer_completes(self, mock_litellm, mode):
+        mock_litellm.completion.side_effect = [
+            *[_tool_call(mode) for _ in range(3)],
+            _answer(mode, "Here is what I have."),
+        ]
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run("Find it", tools={"search": _search_tool([])}, max_steps=4)
+
+        assert output.status.is_success(), output.error
+        assert output.content == "Here is what I have."
+
+    @patch("agentic.agent.agent.litellm")
+    def test_budget_last_step_with_a_tool_call_fails(self, mock_litellm, mode):
+        # Each step reports 15 tokens: a 45-token budget is spent by the step
+        # that triggers the first detection, so step 4 is the last step.
+        mock_litellm.completion.side_effect = [_tool_call(mode) for _ in range(4)]
+        calls: list = []
+        ctx = ExecutionContext(budget=TokenBudget(max_tokens=45))
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run(
+            "Find it", tools={"search": _search_tool(calls)}, context=ctx
+        )
+
+        assert output.status.value == "failed"
+        assert output.error.startswith(DOOM_LOOP_ERROR)
+        assert output.content is None
+        assert output.steps == 4
+        assert len(calls) == 3
+        started = [e for e in output.events if e.get("type") == "step_started"]
+        assert started[-1]["is_last_step"] is True
+        assert len(_warnings(output.events)) == 1
+
+    @patch("agentic.agent.agent.litellm")
+    def test_budget_last_step_with_an_answer_completes(self, mock_litellm, mode):
+        mock_litellm.completion.side_effect = [
+            *[_tool_call(mode) for _ in range(3)],
+            _answer(mode, "Here is what I have."),
+        ]
+        ctx = ExecutionContext(budget=TokenBudget(max_tokens=45))
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run("Find it", tools={"search": _search_tool([])}, context=ctx)
+
+        assert output.status.is_success(), output.error
+        assert output.content == "Here is what I have."
+
+    @patch("agentic.agent.agent.litellm")
+    def test_empty_answer_on_an_ordinary_step_after_a_warning_fails(
+        self, mock_litellm, mode
+    ):
+        # The model stops calling tools after the notice but answers nothing:
+        # the run still ends without an answer after being stuck.
+        mock_litellm.completion.side_effect = [
+            *[_tool_call(mode) for _ in range(3)],
+            _answer(mode, ""),
+        ]
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run("Find it", tools={"search": _search_tool([])})
+
+        assert output.status.value == "failed"
+        assert output.error.startswith(DOOM_LOOP_ERROR)
 
 
 class TestDistinctCallsAreNotFlagged:
