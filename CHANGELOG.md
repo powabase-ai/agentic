@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/powabase-ai/agentic/compare/v0.11.0...v0.11.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* shed the newest tool result's images when they alone exceed a provider's request limit ([#62](https://github.com/powabase-ai/agentic/issues/62)) ([e59be8a](https://github.com/powabase-ai/agentic/commit/e59be8a5451817e80f3d559232fe846dfc9c1d31))
+
 ## [0.11.0](https://github.com/powabase-ai/agentic/compare/v0.10.0...v0.11.0) (2026-12-08)
 
 
