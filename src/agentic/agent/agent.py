@@ -224,7 +224,14 @@ def _run_request(input: str | list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
+def _image_marker(n: int) -> str:
+    """Where the ``n``-th image (1-based, per tool call) of a tool result was."""
+    return f"[image {n}]"
+
+
+def _build_tool_message(
+    tc_id: str, result, tool_name: str | None = None
+) -> tuple[dict, dict | None]:
     """Build a tool result message, handling multimodal content.
 
     LLM APIs require role: "tool" content to be a string. When tool results
@@ -233,27 +240,49 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
     user message to be appended *after* all tool messages (APIs require all
     tool responses to be consecutive).
 
+    Each image keeps its place by a numbered marker (``[image n]``, counted
+    per call). The tool message holds every text part, in order, with the
+    marker where the image was: on the same line when the text right before
+    it is a label, ending in ":" (``PDF page 3: [image 1]``), else on its own
+    line, so a sentence is never read as naming the image. The user
+    message holds only fixed text this function writes: the lead line, a line
+    naming the call (``tc_id``, as the tool message's ``tool_call_id``, and
+    ``tool_name``), and the marker directly before each image. No text the
+    tool returned goes in the user message: it may come from a document, and
+    there it would read as the user's own words.
+
     Returns (tool_message, optional_user_message).
     """
     if isinstance(result, list):
-        text_parts = [
-            item.get("text", "")
-            for item in result
-            if isinstance(item, dict) and item.get("type") == "text"
-        ]
+        lines: list[str] = []
+        image_blocks: list[dict] = []
+        images = 0
+        after_text = False
+        for item in result:
+            if not isinstance(item, dict):
+                after_text = False
+                continue
+            if item.get("type") == "text":
+                lines.append(item.get("text", ""))
+                after_text = True
+            elif item.get("type") == "image_url":
+                images += 1
+                marker = _image_marker(images)
+                image_blocks += [{"type": "text", "text": marker}, item]
+                if after_text and lines[-1].rstrip(" \t").endswith(":"):
+                    lines[-1] = f"{lines[-1]} {marker}"
+                else:
+                    lines.append(marker)
+                after_text = False
+            else:
+                after_text = False
         tool_msg = {
             "role": "tool",
             "tool_call_id": tc_id,
-            "content": "\n".join(text_parts)
-            if text_parts
-            else "[Retrieved multimodal content]",
+            "content": "\n".join(lines) if lines else "[Retrieved multimodal content]",
         }
-        image_blocks = [
-            item
-            for item in result
-            if isinstance(item, dict) and item.get("type") == "image_url"
-        ]
         if image_blocks:
+            call = f"{tc_id} ({tool_name})" if tool_name else tc_id
             user_msg = {
                 "role": "user",
                 "content": [
@@ -261,6 +290,7 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
                         "type": "text",
                         "text": _RETRIEVED_IMAGES_TEXT,
                     },
+                    {"type": "text", "text": f"Images from tool call {call}:"},
                     *image_blocks,
                 ],
             }
@@ -1838,7 +1868,9 @@ class Agent:
                             tc = futures[future]
                             result, record = future.result()
                             all_tool_calls.append(record)
-                            tool_msg, user_msg = _build_tool_message(tc.id, result)
+                            tool_msg, user_msg = _build_tool_message(
+                                tc.id, result, tc.function.name
+                            )
                             working_messages.append(tool_msg)
                             if user_msg:
                                 deferred_image_msgs.append(user_msg)
@@ -1854,7 +1886,9 @@ class Agent:
                         tc, tools, context, step, tool_rules, hooks
                     )
                     all_tool_calls.append(record)
-                    tool_msg, user_msg = _build_tool_message(tc.id, result)
+                    tool_msg, user_msg = _build_tool_message(
+                        tc.id, result, tc.function.name
+                    )
                     working_messages.append(tool_msg)
                     if user_msg:
                         deferred_image_msgs.append(user_msg)
