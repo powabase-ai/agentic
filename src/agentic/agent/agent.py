@@ -2031,7 +2031,11 @@ class Agent:
             # max_steps or budget last step (a small max_steps ends it before
             # a second detection can), or on a step that answers nothing. A
             # stuck run must not come back COMPLETED with no content.
-            if doom_loop_detections and not content:
+            # Whitespace is no answer: a model often sends "\n\n" beside a
+            # tool call, and on the last step only that is left once the
+            # call is dropped.
+            answered = content.strip() if isinstance(content, str) else content
+            if doom_loop_detections and not answered:
                 return AgentOutput(
                     execution_id=context.execution_id,
                     status=ExecutionStatus.FAILED,
