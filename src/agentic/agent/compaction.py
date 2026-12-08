@@ -619,17 +619,13 @@ DEFAULT_MAX_INLINE_IMAGE_BYTES = 20_000_000
 # process with ``AGENT_MAX_IMAGES_PER_REQUEST``; 0 or less means no cap.
 DEFAULT_MAX_IMAGES_PER_REQUEST = 0
 
+# In place of every image the limits remove, whichever limit and whichever
+# message: one text, so a message reads the same from one step to the next
+# and the provider's prompt cache still matches it. It also steers the model:
+# an image that did not fit is not shown by asking for the same again.
 IMAGE_REMOVED_PLACEHOLDER = (
-    "[image removed to keep the request within the provider's limits]"
-)
-
-# In place of an image of the newest turn that did not fit a limit the
-# provider enforces: the images just retrieved are more than one request can
-# carry, so asking for the same again gets the same. The text says so, to
-# steer the model to a narrower search rather than a repeat.
-IMAGE_OVER_LIMIT_PLACEHOLDER = (
-    "[image not sent: the images just retrieved are more than one request to "
-    "this model can carry; narrow the search or ask for fewer pages to see it]"
+    "[image removed to keep the request within the provider's limits; to see "
+    "it, narrow the search or ask for fewer pages]"
 )
 
 
@@ -656,6 +652,9 @@ def max_inline_image_bytes() -> int:
     return _env_int("AGENT_MAX_INLINE_IMAGE_BYTES", DEFAULT_MAX_INLINE_IMAGE_BYTES)
 
 
+_bad_limit_entries_logged: set[str] = set()
+
+
 def provider_max_request_bytes() -> dict[str, int]:
     """The request body limit per provider: ``PROVIDER_MAX_REQUEST_BYTES``
     (``agentic.llm.setup``) with ``AGENT_PROVIDER_MAX_REQUEST_BYTES`` over it.
@@ -663,7 +662,7 @@ def provider_max_request_bytes() -> dict[str, int]:
     The setting is a comma-separated list of ``provider=bytes`` (litellm's
     provider name, e.g. ``bedrock=19000000``); 0 or less removes a provider's
     limit. Read per call, like the other settings here; an entry that does
-    not parse is logged and ignored.
+    not parse is ignored, and logged the first time it is seen.
     """
     limits = dict(PROVIDER_MAX_REQUEST_BYTES)
     raw = os.getenv("AGENT_PROVIDER_MAX_REQUEST_BYTES") or ""
@@ -674,11 +673,14 @@ def provider_max_request_bytes() -> dict[str, int]:
         except ValueError:
             limit = None
         if not provider or limit is None:
-            logger.warning(
-                "Invalid AGENT_PROVIDER_MAX_REQUEST_BYTES entry %r (expected "
-                "provider=bytes); ignored",
-                entry,
-            )
+            # Read on every request; one warning per bad entry is enough.
+            if entry not in _bad_limit_entries_logged:
+                _bad_limit_entries_logged.add(entry)
+                logger.warning(
+                    "Invalid AGENT_PROVIDER_MAX_REQUEST_BYTES entry %r "
+                    "(expected provider=bytes); ignored",
+                    entry,
+                )
         elif limit > 0:
             limits[provider] = limit
         else:
@@ -814,7 +816,7 @@ def limit_inline_image_bytes(
     opposed to a budget of ours: a request over it is refused whatever it
     holds, so its images are never left over it. When the protected messages
     alone exceed it, the newest turn's images are replaced too, in the same
-    order, with ``IMAGE_OVER_LIMIT_PLACEHOLDER``, then the run's request's.
+    order, then the run's request's.
     System messages are never touched. 0 or less, or None, means no such
     limit.
 
@@ -866,8 +868,7 @@ def limit_inline_image_bytes(
             break
         size = _inline_image_len(messages[i]["content"][j])
         if size:
-            over = IMAGE_REMOVED_PLACEHOLDER if i == task_at else None
-            replace(i, j, over or IMAGE_OVER_LIMIT_PLACEHOLDER)
+            replace(i, j, IMAGE_REMOVED_PLACEHOLDER)
             total -= size
             count -= 1 if cap > 0 else 0
 
@@ -875,15 +876,15 @@ def limit_inline_image_bytes(
         logger.warning(
             "inline_image_budget_exceeded bytes=%d budget=%d: the remaining "
             "images are in protected messages (system, the run's request, the "
-            "newest user message)",
+            "newest turn)",
             total,
             budget,
         )
     if count > max(cap, 0):
         logger.warning(
             "image_cap_exceeded images=%d cap=%d: the remaining images are in "
-            "protected messages (system, the run's request, the newest user "
-            "message)",
+            "protected messages (system, the run's request, the newest "
+            "turn)",
             count,
             cap,
         )

@@ -1721,13 +1721,13 @@ class TestInlineImageByteBudget:
         )
         assert _image_tags(result) == ["SYS00", "TASK0", "NEW00", "NEW01"]
         assert compaction.inline_image_bytes(result) <= 4 * size
-        # The image markers stay; the image is replaced in place, by a note
-        # that steers the model to a narrower search.
+        # The image markers stay; the image is replaced in place, by the one
+        # note every removed image gets, which steers the model to a
+        # narrower search.
         newest = result[5]["content"]
         assert newest[4] == {"type": "text", "text": "[image 3]"}
-        assert newest[5]["text"] == compaction.IMAGE_OVER_LIMIT_PLACEHOLDER
-        assert "narrow the search" in compaction.IMAGE_OVER_LIMIT_PLACEHOLDER
-        # An older image gets the ordinary note.
+        assert newest[5]["text"] == compaction.IMAGE_REMOVED_PLACEHOLDER
+        assert "narrow the search" in compaction.IMAGE_REMOVED_PLACEHOLDER
         assert result[3]["content"][0]["text"] == compaction.IMAGE_REMOVED_PLACEHOLDER
 
         # Room for one: everything but the system message's image.
@@ -1800,6 +1800,14 @@ class TestInlineImageByteBudget:
             "B0000",
             "B0001",
         ]
+        # What replaced an image on the first step reads the same on the
+        # second, so the prompt cache still matches up to the newly removed.
+        a_at = len(step1) - 1
+        for before, after in zip(
+            first[a_at]["content"], second[a_at]["content"], strict=True
+        ):
+            if before.get("type") == "text":
+                assert after == before
 
         # The same with a message the loop injects after the images (a
         # budget warning): the images are still the newest turn's.

@@ -143,6 +143,18 @@ def test_the_request_limits_can_be_set_per_process(monkeypatch, setting, expecte
     assert dict(PROVIDER_MAX_REQUEST_BYTES) == {"lyceum": 15_000_000}
 
 
+def test_a_bad_entry_is_logged_once(monkeypatch, caplog):
+    """The setting is read on every request; a typo is reported once."""
+    monkeypatch.setattr(compaction, "_bad_limit_entries_logged", set())
+    monkeypatch.setenv("AGENT_PROVIDER_MAX_REQUEST_BYTES", "bedrock=19MB")
+    with caplog.at_level("WARNING", logger="agentic.agent.compaction"):
+        for _ in range(3):
+            assert compaction.provider_max_request_bytes() == {"lyceum": 15_000_000}
+    warnings = [r for r in caplog.records if "AGENT_PROVIDER_MAX" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "bedrock=19MB" in warnings[0].getMessage()
+
+
 def test_a_limit_set_for_another_provider_is_enforced(monkeypatch):
     """With a limit set, a provider gets the same up-front guard as Lyceum."""
     from agentic.agent.agent import _within_image_budget
