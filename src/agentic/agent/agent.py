@@ -479,6 +479,13 @@ def _within_image_budget(
     held within what that limit leaves for images next to the rest of the
     request, ``tools`` included.
 
+    Both are limits the provider enforces (one known in advance, or one
+    learned from its refusal), so they are passed on as ``hard_max_bytes``:
+    the images the model has just retrieved are removed too when they alone
+    are over one. Kept, they make a request the provider can never accept,
+    and the run fails on it. (For such a provider a configured budget below
+    its limit is passed on the same way.)
+
     Replacing an image rewrites an earlier message, so thinking blocks after
     it would be rejected on replay; they are dropped the way pruning drops
     them. The same list object comes back when nothing had to change.
@@ -491,7 +498,11 @@ def _within_image_budget(
             room if max_bytes is None or max_bytes <= 0 else min(max_bytes, room)
         )
     limited = limit_inline_image_bytes(
-        messages, max_bytes, task_message=task_message, max_images=max_images
+        messages,
+        max_bytes,
+        task_message=task_message,
+        max_images=max_images,
+        hard_max_bytes=max_bytes,
     )
     if limited is messages:
         return messages

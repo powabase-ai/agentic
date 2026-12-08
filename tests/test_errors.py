@@ -161,6 +161,12 @@ class TestRequestTooLarge:
             "Payload Too Large",
             "HTTP 413: Content Too Large",
             "Request too large",
+            # Lyceum (measured 2026-12-08), as litellm words it.
+            "litellm.BadRequestError: LyceumException - Error code: 413 - "
+            "{'error': {'message': 'request body too large', 'type': "
+            "'request_entity_too_large_error', 'param': None}}",
+            '{"error":{"message":"request body too large","type":'
+            '"request_entity_too_large_error","param":null}}',
         ],
     )
     def test_size_refusals(self, message):

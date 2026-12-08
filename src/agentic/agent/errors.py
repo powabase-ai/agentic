@@ -7,13 +7,21 @@ from __future__ import annotations
 # maximum allowed number of bytes", https://platform.claude.com/docs/en/api/errors);
 # the others are the HTTP reason phrases for status 413. LiteLLM maps this
 # provider's 413 to a BadRequestError, so the status code itself is usually
-# gone and only the text is left.
+# gone and only the text is left. Lyceum answers a body over its limit with
+# 413 and {"error": {"message": "request body too large", "type":
+# "request_entity_too_large_error"}} (measured 2026-12-08); litellm keeps the
+# 413 as ``status_code`` only when it built the error from the response, and
+# writes the status into the text of an OpenAI-compatible provider's error
+# as "Error code: 413".
 _REQUEST_TOO_LARGE_PATTERNS = [
     "request_too_large",
     "request too large",
     "request entity too large",
     "payload too large",
     "content too large",
+    "request body too large",
+    "request_entity_too_large",
+    "error code: 413",
 ]
 
 # A request refused because of how many images it carries. One pattern only,

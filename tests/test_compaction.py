@@ -1676,6 +1676,67 @@ class TestInlineImageByteBudget:
         assert result[1] == task
         assert result[5] == messages[5]
 
+    def test_a_hard_limit_also_removes_protected_images(self):
+        """A limit the provider enforces is never left exceeded by images:
+        a request over it is refused, however often it is sent. The newest
+        message's images go after the older ones, its last image first; the
+        run's request after those; system messages never."""
+        task = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                _image_block(400_000, "TASK0"),
+            ],
+        }
+        messages = [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "sys"},
+                    _image_block(400_000, "SYS00"),
+                ],
+            },
+            task,
+            {"role": "assistant", "content": "let me look"},
+            {"role": "user", "content": [_image_block(400_000, "MID00")]},
+            {"role": "assistant", "content": "and more"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[image 1]"},
+                    _image_block(400_000, "NEW00"),
+                    {"type": "text", "text": "[image 2]"},
+                    _image_block(400_000, "NEW01"),
+                    {"type": "text", "text": "[image 3]"},
+                    _image_block(400_000, "NEW02"),
+                ],
+            },
+        ]
+        size = compaction.inline_image_bytes([messages[3]])
+
+        # Room for four images: the older image, then the newest message's
+        # last image go.
+        result = compaction.limit_inline_image_bytes(
+            messages, 4 * size, task_message=task, hard_max_bytes=4 * size
+        )
+        assert _image_tags(result) == ["SYS00", "TASK0", "NEW00", "NEW01"]
+        assert compaction.inline_image_bytes(result) <= 4 * size
+        # The image markers stay; the image is replaced in place.
+        newest = result[5]["content"]
+        assert newest[4] == {"type": "text", "text": "[image 3]"}
+        assert newest[5]["text"] == compaction.IMAGE_REMOVED_PLACEHOLDER
+
+        # Room for one: everything but the system message's image.
+        result = compaction.limit_inline_image_bytes(
+            messages, None, task_message=task, hard_max_bytes=size
+        )
+        assert _image_tags(result) == ["SYS00"]
+        assert result[0] == messages[0]
+
+        # A soft budget alone keeps the protected images, as before.
+        result = compaction.limit_inline_image_bytes(messages, size, task_message=task)
+        assert _image_tags(result) == ["SYS00", "TASK0", "NEW00", "NEW01", "NEW02"]
+
     def test_remote_urls_are_neither_counted_nor_removed(self):
         remote = {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}
         messages = [

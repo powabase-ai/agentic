@@ -725,6 +725,7 @@ def limit_inline_image_bytes(
     max_bytes: int | None = None,
     task_message: dict[str, Any] | None = None,
     max_images: int | None = None,
+    hard_max_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     """Replace the oldest images with a placeholder until the request's
     inline image data fits ``max_bytes`` and its images number at most
@@ -741,15 +742,27 @@ def limit_inline_image_bytes(
     image block, and removes remote ones too, because a provider's limit on
     images per request counts both.
 
-    Never touched: system messages, the run's request (``task_message``, see
-    ``_task_index``) and the newest user message, which holds the images the
-    model has just retrieved. If those alone exceed a limit the result is
-    still over it; that is logged, and the request goes out as is.
+    Not touched by those limits: system messages, the run's request
+    (``task_message``, see ``_task_index``) and the newest user message, which
+    holds the images the model has just retrieved. If those alone exceed a
+    limit the result is still over it; that is logged, and the request goes
+    out as is.
+
+    ``hard_max_bytes`` is a limit the provider enforces on the request, as
+    opposed to a budget of ours: a request over it is refused whatever it
+    holds, so its images are never left over it. When the protected messages
+    alone exceed it, their inline images are replaced too, the newest message
+    first and, within a message, its last image first (a search returns its
+    best match first); the run's request goes last. System messages are
+    never touched. 0 or less, or None, means no such limit.
 
     The input is not mutated. When nothing has to change, the same list object
     is returned.
     """
     budget = max_inline_image_bytes() if max_bytes is None else max_bytes
+    hard = hard_max_bytes if hard_max_bytes is not None and hard_max_bytes > 0 else 0
+    if hard and (budget <= 0 or hard < budget):
+        budget = hard
     cap = max_images_per_request() if max_images is None else max_images
     total = inline_image_bytes(messages) if budget > 0 else 0
     count = image_count(messages) if cap > 0 else 0
@@ -787,6 +800,24 @@ def limit_inline_image_bytes(
         if replaced:
             result[i] = {**msg, "content": content}
             changed = True
+
+    # Over a limit the provider enforces, the protected images go too: the
+    # request could never be sent with them (see ``hard_max_bytes``).
+    for i in sorted(protected, reverse=True):
+        msg = result[i]
+        if not hard or total <= hard or msg.get("role") == "system":
+            continue
+        if not isinstance(msg.get("content"), list):
+            continue
+        content = list(msg["content"])
+        for j in range(len(content) - 1, -1, -1):
+            size = _inline_image_len(content[j])
+            if size and total > hard:
+                content[j] = {"type": "text", "text": IMAGE_REMOVED_PLACEHOLDER}
+                total -= size
+                count -= 1 if cap > 0 else 0
+                result[i] = {**msg, "content": content}
+                changed = True
 
     if total > max(budget, 0):
         logger.warning(

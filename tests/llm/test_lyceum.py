@@ -1210,6 +1210,81 @@ def test_after_a_413_the_retry_keeps_the_tighter_budget_within_the_limit(
     assert tightened[0]["reason"] == "request_too_large"
 
 
+_LYCEUM_413_BODY = {
+    "error": {
+        "message": "request body too large",
+        "type": "request_entity_too_large_error",
+        "param": None,
+    }
+}
+
+
+def test_the_413_lyceum_sends_is_a_size_refusal():
+    """Lyceum's answer to a body over 16 MiB (measured 2026-12-08), as
+    litellm raises it: a BadRequestError, status_code 413."""
+    error = None
+
+    def send(self, request, *args, **kwargs):
+        return httpx.Response(413, json=_LYCEUM_413_BODY, request=request)
+
+    with patch.object(httpx.Client, "send", send):
+        try:
+            litellm.completion(model=KIMI, messages=[{"role": "user", "content": "hi"}])
+        except Exception as e:
+            error = e
+
+    assert type(error).__name__ == "BadRequestError"
+    assert error.status_code == 413
+    assert classify_error(error) == "prompt_too_long"
+    assert is_request_too_large(error)
+    # The text alone tells it too, for a wrapper that drops the status code.
+    assert is_request_too_large(Exception(str(error)))
+
+
+def test_one_tool_result_over_the_limit_is_sent_within_15_mb(monkeypatch):
+    """A search whose result alone carries more than Lyceum's 16 MiB of
+    images. The newest result's images were never removed, so every request
+    for that step was refused with 413 and the run failed; they are removed
+    down to the limit now, the search's first pages kept."""
+    monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+    events: list[dict] = []
+    sent: list[httpx.Request] = []
+    answers = [_tool_call_completion(KIMI), _chat_completion(KIMI)]
+
+    def send(self, request, *args, **kwargs):
+        if request.method != "POST":  # a model-list lookup
+            return httpx.Response(404, json={}, request=request)
+        sent.append(request)
+        if len(request.content) > 16 * 1024 * 1024:
+            return httpx.Response(413, json=_LYCEUM_413_BODY, request=request)
+        return httpx.Response(200, json=answers.pop(0), request=request)
+
+    pages = BuiltinTool(
+        name="echo",
+        description="search",
+        input_schema={"type": "object", "properties": {}},
+        handler=lambda args, ctx: [
+            {"type": "text", "text": "Results:"},
+            *[
+                {"type": "image_url", "image_url": {"url": _png_data_url(1_000_000)}}
+                for _ in range(20)
+            ],
+        ],
+    )
+    with patch.object(httpx.Client, "send", send):
+        output = _agent(KIMI).run(
+            "Research this.",
+            tools={"echo": pages},
+            context=ExecutionContext(on_event=events.append),
+        )
+
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert len(sent) == 2
+    assert all(len(request.content) <= 15_000_000 for request in sent)
+    removed = [e for e in events if e["type"] == "inline_images_removed"]
+    assert [(e["images_before"], e["images_after"]) for e in removed] == [(20, 14)]
+
+
 def test_another_provider_keeps_the_default_inline_image_budget(monkeypatch):
     """Berget has no request limit in PROVIDER_MAX_REQUEST_BYTES: the same
     16 MB of images go out whole, as before."""
