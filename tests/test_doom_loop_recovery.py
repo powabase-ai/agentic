@@ -32,12 +32,12 @@ from agentic.execution.context import ExecutionContext, TokenBudget
 SEARCH_ARGS = '{"q": "same"}'
 
 
-def _plain_tool_call(name, arguments, call_ids=("call_1",)):
+def _plain_tool_call(name, arguments, call_ids=("call_1",), content=None):
     return SimpleNamespace(
         choices=[
             SimpleNamespace(
                 message=SimpleNamespace(
-                    content=None,
+                    content=content,
                     role="assistant",
                     tool_calls=[
                         SimpleNamespace(
@@ -69,8 +69,9 @@ def _plain_answer(content):
     )
 
 
-def _streamed_tool_call(name, arguments):
+def _streamed_tool_call(name, arguments, content=None):
     from tests.fixtures.streams import (
+        content_chunks,
         fake_stream,
         finish_chunk,
         role_chunk,
@@ -80,6 +81,7 @@ def _streamed_tool_call(name, arguments):
 
     return fake_stream(
         role_chunk(),
+        *(content_chunks(content, fragments=1) if content else []),
         *tool_call_chunks(name=name, args=json.loads(arguments), frag_count=2),
         finish_chunk("tool_calls"),
         usage_chunk(prompt_tokens=10, completion_tokens=5),
@@ -111,12 +113,12 @@ def mode(request, monkeypatch):
     return request.param
 
 
-def _tool_call(mode, name="search", arguments=SEARCH_ARGS):
+def _tool_call(mode, name="search", arguments=SEARCH_ARGS, content=None):
     if mode == "streaming":
         # The stream fixture serialises the dict again; normalise so the raw
         # argument strings compare equal across steps either way.
-        return _streamed_tool_call(name, arguments)
-    return _plain_tool_call(name, arguments)
+        return _streamed_tool_call(name, arguments, content=content)
+    return _plain_tool_call(name, arguments, content=content)
 
 
 def _answer(mode, content):
@@ -384,7 +386,7 @@ class TestRunEndingAfterAWarningWithoutAnswerFails:
     must fail as the guard used to fail it, not complete without content.
     """
 
-    @pytest.mark.parametrize("max_steps", [4, 5])
+    @pytest.mark.parametrize("max_steps", [4, 5, 6])
     @patch("agentic.agent.agent.litellm")
     def test_max_steps_last_step_with_a_tool_call_fails(
         self, mock_litellm, mode, max_steps
@@ -462,6 +464,38 @@ class TestRunEndingAfterAWarningWithoutAnswerFails:
 
         assert output.status.is_success(), output.error
         assert output.content == "Here is what I have."
+
+    @pytest.mark.parametrize("max_steps", [4, 7])
+    @patch("agentic.agent.agent.litellm")
+    def test_whitespace_beside_the_last_step_tool_call_fails(
+        self, mock_litellm, mode, max_steps
+    ):
+        # Open-weight models often send "\n\n" before a tool call. On the
+        # last step the call is dropped and only that whitespace is left,
+        # which is no answer: 4 ends on max_steps after one warning, 7 on the
+        # final step forced by the second.
+        mock_litellm.completion.side_effect = [
+            _tool_call(mode, content="\n\n") for _ in range(max_steps)
+        ]
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run(
+            "Find it", tools={"search": _search_tool([])}, max_steps=max_steps
+        )
+
+        assert output.status.value == "failed"
+        assert output.error.startswith(DOOM_LOOP_ERROR)
+
+    @patch("agentic.agent.agent.litellm")
+    def test_whitespace_answer_after_a_warning_fails(self, mock_litellm, mode):
+        mock_litellm.completion.side_effect = [
+            *[_tool_call(mode) for _ in range(3)],
+            _answer(mode, "  \n"),
+        ]
+        agent = Agent(model="gpt-4o-mini", system_prompt="You are helpful.")
+        output = agent.run("Find it", tools={"search": _search_tool([])})
+
+        assert output.status.value == "failed"
+        assert output.error.startswith(DOOM_LOOP_ERROR)
 
     @patch("agentic.agent.agent.litellm")
     def test_empty_answer_on_an_ordinary_step_after_a_warning_fails(
