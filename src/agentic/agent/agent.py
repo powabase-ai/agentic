@@ -27,8 +27,9 @@ from agentic.agent.compaction import (
     image_count,
     inline_image_bytes,
     limit_inline_image_bytes,
+    max_inline_image_bytes,
     prune_messages,
-    request_image_byte_budget,
+    request_byte_room,
     thinking_budget,
     truncate_messages,
     usage_anchor,
@@ -475,34 +476,35 @@ def _within_image_budget(
     ``limit_inline_image_bytes``). ``max_bytes`` and ``max_images`` are the
     run's own tighter limits, set after a provider refused a request; None
     means the configured ones. For a ``model`` whose provider limits the
-    request body (``request_image_byte_budget``), the byte budget is also
-    held within what that limit leaves for images next to the rest of the
+    request body (``request_byte_room``), the byte budget is also held
+    within what that limit leaves for images next to the rest of the
     request, ``tools`` included.
 
-    Both are limits the provider enforces (one known in advance, or one
-    learned from its refusal), so they are passed on as ``hard_max_bytes``:
-    the images the model has just retrieved are removed too when they alone
-    are over one. Kept, they make a request the provider can never accept,
-    and the run fails on it. (For such a provider a configured budget below
-    its limit is passed on the same way.)
+    The provider's limit and the run's ``max_bytes`` are limits the provider
+    enforces (one known in advance, one learned from its refusal), so they
+    are passed on as ``hard_max_bytes``: the images the model has just
+    retrieved are removed too when they alone are over one. Kept, they make
+    a request the provider can never accept, and the run fails on it. The
+    configured budget (``AGENT_MAX_INLINE_IMAGE_BYTES``) stays a soft one.
 
     Replacing an image rewrites an earlier message, so thinking blocks after
     it would be rejected on replay; they are dropped the way pruning drops
     them. The same list object comes back when nothing had to change.
     """
-    room = (
-        request_image_byte_budget(model, messages, tools) if model is not None else None
-    )
+    room = request_byte_room(model, messages, tools) if model is not None else None
+    hard = [limit for limit in (room, max_bytes) if limit is not None and limit > 0]
     if room is not None:
+        configured = max_inline_image_bytes()
+        budget = min(room, configured) if configured > 0 else room
         max_bytes = (
-            room if max_bytes is None or max_bytes <= 0 else min(max_bytes, room)
+            budget if max_bytes is None or max_bytes <= 0 else min(max_bytes, budget)
         )
     limited = limit_inline_image_bytes(
         messages,
         max_bytes,
         task_message=task_message,
         max_images=max_images,
-        hard_max_bytes=max_bytes,
+        hard_max_bytes=min(hard) if hard else None,
     )
     if limited is messages:
         return messages
@@ -1029,8 +1031,10 @@ class Agent:
 
                 # Request size: providers refuse a request over their byte
                 # limit whatever its token count, and inline images are what
-                # gets one there. The oldest are replaced with a placeholder,
-                # in this request only — the history keeps them — before the
+                # gets one there. Images are replaced with a placeholder, the
+                # oldest turn's first (see `limit_inline_image_bytes`; the
+                # newest turn's only over a limit the provider enforces), in
+                # this request only — the history keeps them — before the
                 # token check, so a compaction call below is sent the same,
                 # size-limited prefix the real call is.
                 limited = _within_image_budget(
@@ -1309,11 +1313,17 @@ class Agent:
                     # request is retried with a tighter limit instead, which
                     # then holds for the rest of the run: half the image bytes
                     # that were sent, or an image count at the provider's
-                    # threshold, the oldest images going first. Each limit is
-                    # tightened at most once per run, and only when that
-                    # really takes an image out of this request, so this
+                    # threshold, the oldest turn's images going first. The
+                    # byte limit is one the provider enforces, so the newest
+                    # turn's images go too when they alone are over it. Each
+                    # limit is tightened at most once per run, and only when
+                    # that really takes an image out of this request, so this
                     # branch runs at most twice and cannot loop; a second
-                    # refusal falls through to the paths below.
+                    # refusal falls through to the paths below. A 413 caused
+                    # by text rather than images still halves the image bytes
+                    # for the rest of the run, and costs one more refused
+                    # call before the compaction below; rare, and the
+                    # compaction it then gets to is the same.
                     if error_type == "prompt_too_long":
                         shed_reason = None
                         tighter_bytes, tighter_cap = image_byte_budget, image_cap

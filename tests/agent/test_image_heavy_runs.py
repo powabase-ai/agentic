@@ -698,6 +698,43 @@ class TestOneResultOverTheLimit:
         # The history keeps every image.
         assert len(_image_tags(output.messages)) == 10
 
+    def test_parallel_results_keep_their_best_pages_alike(self):
+        # Two searches in one step, 10 pages each. Both results are the
+        # newest turn: the retry trims each from its end, so neither loses
+        # its best pages to the other.
+        class _Parallel(_LimitedProvider):
+            def __call__(self, **kwargs):
+                response = super().__call__(**kwargs)
+                if self._issued == 1 and len(self.agent_calls) == 1:
+                    calls = [
+                        _tool_call(i, None).choices[0].message.tool_calls[0]
+                        for i in (1, 2)
+                    ]
+                    response.choices[0].message.tool_calls = calls
+                    self._issued = 2
+                return response
+
+        provider = _Parallel(
+            max_bytes=4_000_000,
+            searches=2,
+            too_large=lambda: _lyceum_413(True),
+        )
+        output, events = _run(provider, tool=_pages_tool({1: 10, 2: 10}), max_steps=6)
+
+        assert output.status.is_success(), output.error
+        assert len(provider.refused) == 1
+        assert len(_image_tags(provider.refused[0])) == 20
+        retry = provider.agent_calls[-1]
+        assert compaction.inline_image_bytes(retry) <= 3_100_000
+        per_message = [
+            _image_tags([m]) for m in retry if isinstance(m.get("content"), list)
+        ]
+        per_message = [tags for tags in per_message if tags]
+        assert len(per_message) == 2
+        first, second = per_message
+        assert first == second == [f"IMG{p:02d}" for p in range(len(first))]
+        assert len(first) >= 4
+
 
 class TestImageCap:
     def test_cap_keeps_the_newest_images(self, monkeypatch):

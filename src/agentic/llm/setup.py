@@ -132,6 +132,8 @@ OPENAI_LIKE_PROVIDERS: frozenset[str] = frozenset(OPENAI_LIKE_PROVIDER_KEY_ENVS)
 # by default (agentic.agent.compaction.DEFAULT_MAX_INLINE_IMAGE_BYTES). The
 # guard then keeps the request's images within what is left of this limit
 # after the rest of the request. A provider not listed keeps the default.
+# ``AGENT_PROVIDER_MAX_REQUEST_BYTES`` adds or changes limits per process
+# (agentic.agent.compaction.provider_max_request_bytes).
 #
 # Lyceum: the limit is 16 MiB of request body. A body of 16,777,216 bytes
 # passed and one of 16,777,217 got HTTP 413 (measured 2026-12-08); an
