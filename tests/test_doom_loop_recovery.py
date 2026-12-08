@@ -268,7 +268,7 @@ class TestFirstDetectionWarns:
         assert output.status.is_success(), output.error
         messages = mock_litellm.completion.call_args_list[3].kwargs["messages"]
         last_tool = max(i for i, m in enumerate(messages) if m["role"] == "tool")
-        assert messages[last_tool]["content"].startswith("page 1\n\n[Notice:")
+        assert messages[last_tool]["content"].startswith("page 1\n[image 1]\n\n[Notice:")
         after = messages[last_tool + 1]
         assert after["role"] == "user"
         assert image in after["content"]
