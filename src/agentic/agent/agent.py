@@ -44,7 +44,12 @@ from agentic.agent.message import drop_reasoning_replay_fields, reasoning_replay
 from agentic.agent.normalization import normalize_messages
 from agentic.agent.output import AgentOutput, ToolCallRecord
 from agentic.agent.session import AgentSession
-from agentic.agent.tools import ToolDefinition
+from agentic.agent.tools import (
+    ToolDefinition,
+    argument_check_enabled,
+    check_arguments,
+    parameter_names,
+)
 from agentic.execution.context import ExecutionContext
 from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
@@ -267,6 +272,41 @@ def _build_tool_message(tc_id: str, result) -> tuple[dict, dict | None]:
             "tool_call_id": tc_id,
             "content": result,
         }, None
+
+
+def _repeated_call_notice(tool_name: str, final: bool) -> str:
+    """What the repeated-call guard tells the model, on the repeated call's
+    result."""
+    notice = (
+        f"[Notice: you have called `{tool_name}` 3 times in a row with "
+        "identical arguments. Repeating the same call will not change the "
+        "result. "
+    )
+    if final:
+        return notice + (
+            "This happened twice, so tool use is disabled for the rest of this "
+            "response: answer the request with the information you already "
+            "have.]"
+        )
+    return notice + (
+        "Change the arguments (check the tool's parameter names), try a "
+        "different approach, or answer with the information you already have.]"
+    )
+
+
+def _with_repeated_call_notice(
+    messages: list[dict[str, Any]], call_id: str, notice: str
+) -> list[dict[str, Any]]:
+    """``messages`` with ``notice`` appended to the result of tool call
+    ``call_id``: the newest such result, as a provider may reuse ids across
+    steps. The guard runs right after the call, so its result is there."""
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "tool" and message.get("tool_call_id") == call_id:
+            content = message.get("content")
+            text = f"{content}\n\n{notice}" if content else notice
+            return messages[:i] + [{**message, "content": text}] + messages[i + 1 :]
+    return messages
 
 
 def _provider_of(model: str) -> str | None:
@@ -738,7 +778,7 @@ class Agent:
           Phase 2 (LLM Call) — call litellm, accumulate usage, enforce budget
           Phase 3 (Decision) — stop if no tool calls or last step
           Phase 4 (Tool Execution) — execute tools, record results
-          Phase 5 (Continuation) — compaction, doom loop check, advance state
+          Phase 5 (Continuation) — repeated-call guard, compaction, advance state
 
         Args:
             input: The user input. Can be a string or a list of message dicts
@@ -862,8 +902,12 @@ class Agent:
                 "cache_creation_tokens": 0,
                 "total_tokens": 0,
             }
-            # For doom loop detection: list of (tool_name, arguments_str) tuples
-            recent_calls: list[tuple[str, str]] = []
+            # Repeated-call guard: (tool_name, arguments_str, call_id) of the
+            # calls run, the detections so far, and whether the guard has made
+            # the next step the final answer step.
+            recent_calls: list[tuple[str, str, str]] = []
+            doom_loop_detections = 0
+            doom_loop_final_step = False
             # One free retry per run when the provider rejects a replayed
             # thinking block's signature (see the LLM-call `except`).
             thinking_backstop_used = False
@@ -904,7 +948,9 @@ class Agent:
                         reasoning_requested=reasoning_was_requested,
                     )
 
-                is_last_step = step >= max_steps or state.budget_exhausted
+                is_last_step = (
+                    step >= max_steps or state.budget_exhausted or doom_loop_final_step
+                )
 
                 # On the last step, force a text-only response. Where the
                 # provider accepts it (``accepts_tool_choice_none``), the tools
@@ -1797,7 +1843,7 @@ class Agent:
                             if user_msg:
                                 deferred_image_msgs.append(user_msg)
                             recent_calls.append(
-                                (tc.function.name, tc.function.arguments)
+                                (tc.function.name, tc.function.arguments, tc.id)
                             )
 
                 # Execute exclusive tools sequentially
@@ -1812,7 +1858,9 @@ class Agent:
                     working_messages.append(tool_msg)
                     if user_msg:
                         deferred_image_msgs.append(user_msg)
-                    recent_calls.append((tc.function.name, tc.function.arguments))
+                    recent_calls.append(
+                        (tc.function.name, tc.function.arguments, tc.id)
+                    )
 
                 # Append multimodal image messages after ALL tool messages
                 working_messages.extend(deferred_image_msgs)
@@ -1842,6 +1890,45 @@ class Agent:
                         events=collected_events,
                         reasoning_artifact=last_artifact,
                         reasoning_requested=reasoning_was_requested,
+                    )
+
+                # Repeated-call guard: the last 3 calls run were identical
+                # (same tool, same raw arguments). A model stuck on a call
+                # gets the same result each time, so the run is steered out
+                # instead of failed: the first time, a notice on the repeated
+                # call's result tells the model so; the second time, the next
+                # step is the final, tool-less answer step (as on the
+                # max_steps last step). A run that has had a warning and
+                # ends without an answer fails (after the loop). The notice goes on the
+                # tool result rather than in a message of its own: it is new
+                # in this step (no cached prefix or thinking signature covers
+                # it), and it needs no role a provider might refuse mid-run.
+                if (
+                    len(recent_calls) >= 3
+                    and recent_calls[-1][:2] == recent_calls[-2][:2]
+                    and recent_calls[-1][:2] == recent_calls[-3][:2]
+                ):
+                    repeated_tool, _, repeated_id = recent_calls[-1]
+                    recent_calls.clear()
+                    doom_loop_detections += 1
+                    doom_loop_final_step = doom_loop_detections >= 2
+                    context.emit_event(
+                        {
+                            "type": "doom_loop_warning",
+                            # A sub-agent shares its parent's on_event; the
+                            # id says which run warned.
+                            "execution_id": context.execution_id,
+                            "step": step,
+                            "tool_name": repeated_tool,
+                            "repeats": 3,
+                            "detection": doom_loop_detections,
+                            "forced_final_answer": doom_loop_final_step,
+                        }
+                    )
+                    working_messages = _with_repeated_call_notice(
+                        working_messages,
+                        repeated_id,
+                        _repeated_call_notice(repeated_tool, doom_loop_final_step),
                     )
 
                 # Compaction check: summarize history if context is growing large
@@ -1919,25 +2006,6 @@ class Agent:
                     else:
                         state = state.with_compact_failure()
 
-                # Check for doom loop: last 3 calls identical
-                if len(recent_calls) >= 3:
-                    last_three = recent_calls[-3:]
-                    if last_three[0] == last_three[1] == last_three[2]:
-                        return AgentOutput(
-                            execution_id=context.execution_id,
-                            status=ExecutionStatus.FAILED,
-                            started_at=started_at,
-                            completed_at=datetime.now(),
-                            error="Doom loop detected: 3 identical tool calls in a row",
-                            messages=working_messages,
-                            usage=total_usage,
-                            steps=step,
-                            tool_calls=all_tool_calls,
-                            events=collected_events,
-                            reasoning_artifact=last_artifact,
-                            reasoning_requested=reasoning_was_requested,
-                        )
-
                 # ===== PHASE 5: CONTINUATION =====
                 if budget_msg is not None:
                     working_messages.append(budget_msg)
@@ -1955,6 +2023,40 @@ class Agent:
             )
             if content != assistant_msg.content:
                 working_messages[-1] = {**working_messages[-1], "content": content}
+
+            # The repeated-call guard warned in this run and the run ends
+            # without an answer: the run fails as the guard used to fail it.
+            # That covers the final step the guard forced (second detection),
+            # and also a run that ends after the first detection on the
+            # max_steps or budget last step (a small max_steps ends it before
+            # a second detection can), or on a step that answers nothing. A
+            # stuck run must not come back COMPLETED with no content.
+            # Whitespace is no answer: a model often sends "\n\n" beside a
+            # tool call, and on the last step only that is left once the
+            # call is dropped.
+            answered = content.strip() if isinstance(content, str) else content
+            if doom_loop_detections and not answered:
+                return AgentOutput(
+                    execution_id=context.execution_id,
+                    status=ExecutionStatus.FAILED,
+                    started_at=started_at,
+                    completed_at=datetime.now(),
+                    error=(
+                        "Doom loop detected: 3 identical tool calls in a row"
+                        + (
+                            ", twice, and the final answer step produced no answer"
+                            if doom_loop_final_step
+                            else ", and the run ended without an answer"
+                        )
+                    ),
+                    messages=working_messages,
+                    usage=total_usage,
+                    steps=step,
+                    tool_calls=all_tool_calls,
+                    events=collected_events,
+                    reasoning_artifact=last_artifact,
+                    reasoning_requested=reasoning_was_requested,
+                )
 
             # PreResponse hook: allow hooks to inspect/block/modify final output
             if hooks and content:
@@ -2364,10 +2466,13 @@ class Agent:
         """
         tool_name = tc.function.name
         arguments_str = tc.function.arguments
+        # Why the arguments did not parse, for the argument check below.
+        invalid_json: str | None = None
         try:
             arguments = json.loads(arguments_str) if arguments_str else {}
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as decode_error:
             arguments = {}
+            invalid_json = str(decode_error)
 
         context.emit_event(
             {
@@ -2384,7 +2489,7 @@ class Agent:
 
         # === Pre-execution pipeline ===
         if tool_def:
-            # Step 1: Schema-level input validation
+            # Step 1: The tool's own input validation (validate_input)
             valid, validation_msg = tool_def.validate_input(arguments)
             if not valid:
                 result = f"Error: Input validation failed — {validation_msg}"
@@ -2447,6 +2552,54 @@ class Agent:
                     )
                 if pre_result.modified_input is not None:
                     arguments = pre_result.modified_input
+                    invalid_json = None
+
+            # Step 4: Check the arguments the tool will receive against its
+            # schema (``check_arguments``). After the hooks, so a key a hook
+            # fills in counts. A call that cannot be what the tool expects
+            # (invalid JSON, a required key missing, no known key at all) is
+            # answered with the valid parameter names instead of running the
+            # tool, which a permissive tool would answer with the same
+            # unhelpful result every time. AGENT_TOOL_ARGUMENT_CHECK=false
+            # turns this off.
+            # Because it runs after the hooks, an approval hook may ask a
+            # person to approve a call that is then refused here, and the
+            # approved tool does not run. That order is deliberate: checking
+            # first would refuse calls a hook's modified_input would repair.
+            if argument_check_enabled():
+                schema = tool_def.input_schema
+                # Invalid JSON is refused only when the schema requires a
+                # key: an all-optional tool runs with {} as it did before.
+                required = schema.get("required") if isinstance(schema, dict) else None
+                required_keys = (
+                    [k for k in required if isinstance(k, str)]
+                    if isinstance(required, list)
+                    else []
+                )
+                if invalid_json is not None and required_keys:
+                    names = parameter_names(schema) or ", ".join(
+                        f"{name} (required)" for name in required_keys
+                    )
+                    problem = (
+                        f"Error: the arguments are not valid JSON ({invalid_json}). "
+                        f"Send a JSON object with: {names}."
+                    )
+                else:
+                    problem = check_arguments(tool_def.input_schema, arguments)
+                    if problem is not None:
+                        problem = f"Error: Input validation failed — {problem}"
+                if problem is not None:
+                    tool_duration_ms = int((time.monotonic() - tool_start) * 1000)
+                    return self._finish_tool(
+                        problem,
+                        tool_def,
+                        tool_name,
+                        arguments,
+                        step,
+                        context,
+                        tc,
+                        tool_duration_ms,
+                    )
 
         # === OnDelegation hook for DelegateTool ===
         if hooks and tool_def:

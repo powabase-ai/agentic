@@ -184,14 +184,13 @@ class TestReactLoopSafety:
 
     @patch("agentic.agent.agent.litellm")
     def test_doom_loop_detection(self, mock_litellm):
+        # A model that only ever repeats the same call: warned after 3, forced
+        # to answer after 6, and still calling the tool on that final step.
+        # See tests/test_doom_loop_recovery.py for the recoverable paths.
         def make_tool_call():
             return _mock_tool_call_response("search", '{"q": "same"}')
 
-        mock_litellm.completion.side_effect = [
-            make_tool_call(),
-            make_tool_call(),
-            make_tool_call(),
-        ]
+        mock_litellm.completion.side_effect = [make_tool_call() for _ in range(7)]
 
         tool = BuiltinTool(
             name="search",
@@ -207,9 +206,8 @@ class TestReactLoopSafety:
         output = agent.run("Find it", tools={"search": tool}, max_steps=25)
 
         assert output.status.value == "failed"
-        assert (
-            "doom loop" in output.error.lower() or "identical" in output.error.lower()
-        )
+        assert "Doom loop detected" in output.error
+        assert mock_litellm.completion.call_count == 7
 
 
 class TestReactLoopEvents:
