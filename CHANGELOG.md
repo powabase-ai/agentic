@@ -12,6 +12,11 @@
 
 * mark where each image was when a multimodal tool result is split ([#60](https://github.com/powabase-ai/agentic/issues/60)) ([6146ebf](https://github.com/powabase-ai/agentic/commit/6146ebf45f58ec9f36403edac19c178daf3083ce))
 
+### ⚠ Behaviour change
+
+* Three identical consecutive tool calls no longer fail a run at once. The model gets a notice; a run that then answers (or answers on a forced final step) completes, and a `doom_loop_warning` event is emitted. A run that still ends without an answer fails with the same `Doom loop detected` error, after up to 4 more LLM calls than before.
+* Tool calls are checked against the tool's schema before the tool runs. Refused with a tool error: invalid JSON when the schema has `required` keys, a missing `required` key, or only keys unknown to `properties`. Strict-mode schemas that list every key in `required` therefore refuse calls that leave one out. `AGENT_TOOL_ARGUMENT_CHECK=false` restores the old behaviour.
+
 ## [0.10.0](https://github.com/powabase-ai/agentic/compare/v0.9.0...v0.10.0) (2026-12-07)
 
 
