@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.2](https://github.com/powabase-ai/agentic/compare/v0.11.1...v0.11.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* wait and retry when the provider refuses a tree-building call as busy ([#64](https://github.com/powabase-ai/agentic/issues/64)) ([20cf33a](https://github.com/powabase-ai/agentic/commit/20cf33a47b992798353c9079ba3d96ffbf41d0e3))
+
 ## [0.11.1](https://github.com/powabase-ai/agentic/compare/v0.11.0...v0.11.1) (2026-12-08)
 
 
