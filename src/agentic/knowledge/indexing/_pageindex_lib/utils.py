@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import os
+import random
 import re
 from datetime import datetime
 from io import BytesIO
@@ -116,6 +117,7 @@ __all__ = [
     "PAGEINDEX_MIN_PARAGRAPH_COUNT",
     "PAGEINDEX_MIN_TOKEN_THRESHOLD",
     "PAGEINDEX_SUMMARY_TOKEN_THRESHOLD",
+    "PAGEINDEX_LLM_BUSY_RETRIES",
     "PAGEINDEX_LLM_MAX_CONCURRENT",
     "PAGEINDEX_LLM_NUM_RETRIES",
     "PAGEINDEX_LLM_TIMEOUT",
@@ -155,6 +157,19 @@ def count_tokens(text, model=None):
     return len(tokens)
 
 
+def _busy_retry_delay(attempt: int) -> float:
+    """Seconds to wait before repeat number ``attempt`` + 1 of a call the
+    provider refused as busy: 2, 4, 8, 16, then 32 from there on, each spread
+    by a quarter either way (so 40 at most) so that calls refused in the same
+    burst do not all come back in the same instant."""
+    return min(2 ** (attempt + 1), 32) * random.uniform(0.75, 1.25)
+
+
+# Refusals that arrive as a rate limit but that no wait can cure: a spent
+# quota, and a request larger than the provider accepts.
+_NOT_CURED_BY_WAITING = ("insufficient_quota", "Request too large")
+
+
 async def _llm_completion(
     model: str,
     prompt: str,
@@ -190,11 +205,50 @@ async def _llm_completion(
         )
 
     sem = _llm_semaphore_var.get()
-    if sem is not None:
-        async with sem:
-            response = await _call()
-    else:
-        response = await _call()
+    waited = 0.0
+    for attempt in range(PAGEINDEX_LLM_BUSY_RETRIES + 1):
+        try:
+            if sem is not None:
+                async with sem:
+                    response = await _call()
+            else:
+                response = await _call()
+            break
+        except (litellm.ServiceUnavailableError, litellm.RateLimitError) as exc:
+            answer = f"{type(exc).__name__} {exc.status_code}: {str(exc)[:200]}"
+            if any(marker in str(exc) for marker in _NOT_CURED_BY_WAITING):
+                raise
+            if attempt == PAGEINDEX_LLM_BUSY_RETRIES:
+                if attempt:
+                    logger.error(
+                        "[llm_completion] %s still refuses the call as busy "
+                        "after %d attempts and %.0fs of waiting; giving up (%s)",
+                        routed_model,
+                        attempt + 1,
+                        waited,
+                        answer,
+                    )
+                raise
+            # Outside the semaphore: a call that waits holds no slot.
+            delay = _busy_retry_delay(attempt)
+            logger.warning(
+                "[llm_completion] %s refused the call as busy (%s); "
+                "retry %d of %d in %.0fs",
+                routed_model,
+                answer,
+                attempt + 1,
+                PAGEINDEX_LLM_BUSY_RETRIES,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            waited += delay
+    if attempt:
+        logger.info(
+            "[llm_completion] %s answered on attempt %d after %.0fs of waiting",
+            routed_model,
+            attempt + 1,
+            waited,
+        )
 
     content = response.choices[0].message.content or ""
     finish_reason = response.choices[0].finish_reason
@@ -934,6 +988,7 @@ class ConfigLoader:
 from agentic.knowledge.model_config import (  # noqa: E402
     PAGEINDEX_DOC_DESCRIPTION_MAX_TOKENS,
     PAGEINDEX_INDEXING_MODEL,
+    PAGEINDEX_LLM_BUSY_RETRIES,
     PAGEINDEX_LLM_MAX_CONCURRENT,
     PAGEINDEX_LLM_NUM_RETRIES,
     PAGEINDEX_LLM_TIMEOUT,

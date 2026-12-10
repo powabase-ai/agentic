@@ -398,6 +398,16 @@ PAGEINDEX_LLM_TIMEOUT = _int_env("PAGEINDEX_LLM_TIMEOUT", 300)
 # fully restore the previous no-retry behavior. Env-overridable: PAGEINDEX_LLM_NUM_RETRIES.
 PAGEINDEX_LLM_NUM_RETRIES = _int_env("PAGEINDEX_LLM_NUM_RETRIES", 1)
 
+# How many times a tree-building call is repeated, after a pause, when the
+# provider refuses it as busy: HTTP 503 (no capacity) or 429 (rate limit).
+# litellm's retry above re-sends immediately, and a provider that is out of
+# capacity refuses that again within the same second, so a refusal of the
+# call and of that one re-send used to fail the whole indexing job. Such refusals come in short bursts and carry no
+# response, so waiting is cheap; the pauses (_pageindex_lib/utils.py) add up
+# to about a minute. Set to 0 to fail on the first refusal as before.
+# Env-overridable: PAGEINDEX_LLM_BUSY_RETRIES.
+PAGEINDEX_LLM_BUSY_RETRIES = max(0, _int_env("PAGEINDEX_LLM_BUSY_RETRIES", 5))
+
 # LightOnOCR page images in flight per document.
 #
 # The model takes one page image per request, so a document costs one round
