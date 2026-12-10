@@ -109,6 +109,104 @@ async def test_an_error_that_is_not_a_busy_refusal_is_raised_at_once():
     assert sleep.await_count == 0
 
 
+def _quota_spent():
+    return litellm.RateLimitError(
+        message=(
+            "Error code: 429 - You exceeded your current quota. "
+            "{'type': 'insufficient_quota', 'code': 'insufficient_quota'}"
+        ),
+        llm_provider="example",
+        model="example-model",
+    )
+
+
+def _request_too_large():
+    return litellm.RateLimitError(
+        message="RateLimitError: Request too large for example-model: limit 30000, requested 41250",
+        llm_provider="example",
+        model="example-model",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [_quota_spent, _request_too_large])
+async def test_a_refusal_that_no_wait_can_cure_is_raised_at_once(refusal):
+    # Both arrive as a rate limit, and neither a spent quota nor an oversized
+    # request gets through by asking again a few seconds later.
+    acompletion = AsyncMock(side_effect=refusal())
+    with patch(ACOMPLETION, new=acompletion), patch(SLEEP, new=AsyncMock()) as sleep:
+        with pytest.raises(litellm.RateLimitError):
+            await _llm_completion(model="gpt-4o", prompt="hi")
+
+    assert acompletion.await_count == 1
+    assert sleep.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_the_retry_warning_says_what_the_provider_answered(caplog):
+    acompletion = AsyncMock(side_effect=[_busy(), _fake_response()])
+    with patch(ACOMPLETION, new=acompletion), patch(SLEEP, new=AsyncMock()):
+        with caplog.at_level("WARNING", logger=utils.logger.name):
+            await _llm_completion(model="gpt-4o", prompt="hi")
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "503" in warnings[0]
+    assert "inference capacity exhausted" in warnings[0]
+    assert "retry 1 of 5" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_after_a_wait_is_logged(caplog):
+    acompletion = AsyncMock(side_effect=[_busy(), _busy(), _fake_response()])
+    with patch(ACOMPLETION, new=acompletion), patch(SLEEP, new=AsyncMock()):
+        with caplog.at_level("INFO", logger=utils.logger.name):
+            await _llm_completion(model="gpt-4o", prompt="hi")
+
+    infos = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    assert any("answered on attempt 3" in m for m in infos)
+
+
+@pytest.mark.asyncio
+async def test_a_call_answered_first_time_logs_nothing_about_waiting(caplog):
+    acompletion = AsyncMock(return_value=_fake_response())
+    with patch(ACOMPLETION, new=acompletion), patch(SLEEP, new=AsyncMock()):
+        with caplog.at_level("INFO", logger=utils.logger.name):
+            await _llm_completion(model="gpt-4o", prompt="hi")
+
+    assert [r for r in caplog.records if "attempt" in r.getMessage()] == []
+
+
+@pytest.mark.asyncio
+async def test_giving_up_is_logged_with_the_attempts_and_the_time_waited(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(utils.random, "uniform", lambda a, b: 1.0)
+    acompletion = AsyncMock(side_effect=_always_busy)
+    with patch(ACOMPLETION, new=acompletion), patch(SLEEP, new=AsyncMock()):
+        with caplog.at_level("WARNING", logger=utils.logger.name):
+            with pytest.raises(litellm.ServiceUnavailableError):
+                await _llm_completion(model="gpt-4o", prompt="hi")
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "6 attempts" in errors[0]
+    assert "62s" in errors[0]  # 2 + 4 + 8 + 16 + 32
+    assert "inference capacity exhausted" in errors[0]
+
+
+def test_pause_doubles_from_two_seconds_and_caps_at_32(monkeypatch):
+    monkeypatch.setattr(utils.random, "uniform", lambda a, b: 1.0)
+    assert [utils._busy_retry_delay(n) for n in range(7)] == [2, 4, 8, 16, 32, 32, 32]
+
+
+def test_pause_is_spread_a_quarter_either_way(monkeypatch):
+    seen = []
+    monkeypatch.setattr(utils.random, "uniform", lambda a, b: seen.append((a, b)) or b)
+    assert utils._busy_retry_delay(0) == 2.5
+    assert seen == [(0.75, 1.25)]
+
+
 @pytest.mark.asyncio
 async def test_the_wait_does_not_hold_a_concurrency_slot():
     # One slot: a call that is waiting to retry must not block the others.

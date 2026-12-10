@@ -159,10 +159,15 @@ def count_tokens(text, model=None):
 
 def _busy_retry_delay(attempt: int) -> float:
     """Seconds to wait before repeat number ``attempt`` + 1 of a call the
-    provider refused as busy: 2, 4, 8, 16, then 32 at most, each spread by a
-    quarter either way so that calls refused in the same burst do not all
-    come back in the same instant."""
+    provider refused as busy: 2, 4, 8, 16, then 32 from there on, each spread
+    by a quarter either way (so 40 at most) so that calls refused in the same
+    burst do not all come back in the same instant."""
     return min(2 ** (attempt + 1), 32) * random.uniform(0.75, 1.25)
+
+
+# Refusals that arrive as a rate limit but that no wait can cure: a spent
+# quota, and a request larger than the provider accepts.
+_NOT_CURED_BY_WAITING = ("insufficient_quota", "Request too large")
 
 
 async def _llm_completion(
@@ -200,6 +205,7 @@ async def _llm_completion(
         )
 
     sem = _llm_semaphore_var.get()
+    waited = 0.0
     for attempt in range(PAGEINDEX_LLM_BUSY_RETRIES + 1):
         try:
             if sem is not None:
@@ -209,7 +215,19 @@ async def _llm_completion(
                 response = await _call()
             break
         except (litellm.ServiceUnavailableError, litellm.RateLimitError) as exc:
+            answer = f"{type(exc).__name__} {exc.status_code}: {str(exc)[:200]}"
+            if any(marker in str(exc) for marker in _NOT_CURED_BY_WAITING):
+                raise
             if attempt == PAGEINDEX_LLM_BUSY_RETRIES:
+                if attempt:
+                    logger.error(
+                        "[llm_completion] %s still refuses the call as busy "
+                        "after %d attempts and %.0fs of waiting; giving up (%s)",
+                        routed_model,
+                        attempt + 1,
+                        waited,
+                        answer,
+                    )
                 raise
             # Outside the semaphore: a call that waits holds no slot.
             delay = _busy_retry_delay(attempt)
@@ -217,12 +235,20 @@ async def _llm_completion(
                 "[llm_completion] %s refused the call as busy (%s); "
                 "retry %d of %d in %.0fs",
                 routed_model,
-                type(exc).__name__,
+                answer,
                 attempt + 1,
                 PAGEINDEX_LLM_BUSY_RETRIES,
                 delay,
             )
             await asyncio.sleep(delay)
+            waited += delay
+    if attempt:
+        logger.info(
+            "[llm_completion] %s answered on attempt %d after %.0fs of waiting",
+            routed_model,
+            attempt + 1,
+            waited,
+        )
 
     content = response.choices[0].message.content or ""
     finish_reason = response.choices[0].finish_reason
