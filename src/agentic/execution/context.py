@@ -135,7 +135,14 @@ class ExecutionContext:
         """Name the execution that emitted ``event``: its id and depth, and
         for a delegated agent its name and id. Contexts share one ``on_event``
         down an orchestration, so without this a consumer cannot tell whose
-        event it is. Keys the event already has are kept."""
+        event it is.
+
+        These four keys always mean the emitter, so no event of this library
+        sets one itself: an event about another execution names it with a
+        key of its own (``child_execution_id``, ``child_agent_id``). A key
+        the event already has is kept, which leaves a host's own events as
+        the host wrote them.
+        """
         event.setdefault("execution_id", self.execution_id)
         event.setdefault("depth", self.depth)
         if self.agent_name is not None:

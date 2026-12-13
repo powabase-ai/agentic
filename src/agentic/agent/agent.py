@@ -1970,9 +1970,6 @@ class Agent:
                     context.emit_event(
                         {
                             "type": "doom_loop_warning",
-                            # A sub-agent shares its parent's on_event; the
-                            # id says which run warned.
-                            "execution_id": context.execution_id,
                             "step": step,
                             "tool_name": repeated_tool,
                             "repeats": 3,
