@@ -376,8 +376,10 @@ class DelegateTool(ToolDefinition):
         context.emit_event(
             {
                 "type": "delegation_started",
+                # The parent emits this, so the stamped agent_name/agent_id
+                # are the parent's; the delegate is "agent"/"child_agent_id".
                 "agent": agent_name,
-                "agent_id": self.agent_id,
+                "child_agent_id": self.agent_id,
                 "task": arguments.get("task", ""),
                 "child_execution_id": child_ctx.execution_id,
             }
@@ -394,7 +396,7 @@ class DelegateTool(ToolDefinition):
             {
                 "type": "delegation_completed",
                 "agent": agent_name,
-                "agent_id": self.agent_id,
+                "child_agent_id": self.agent_id,
                 "child_execution_id": child_ctx.execution_id,
                 "status": output.status.value,
                 "steps": output.steps,
