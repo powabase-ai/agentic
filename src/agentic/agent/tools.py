@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import Callable
@@ -318,8 +319,45 @@ class McpTool(ToolDefinition):
         )
 
 
-# Agent.run() arguments a delegation passes itself; run_options cannot set them.
+# Agent.run() arguments run_options cannot set. A delegation passes input,
+# context, tools and max_steps itself. It passes no session: a delegate's
+# input is its task alone.
 RESERVED_RUN_OPTIONS = frozenset({"input", "session", "context", "tools", "max_steps"})
+
+
+def validate_run_options(run_options: dict[str, Any] | None, agent: Any = None) -> None:
+    """Raise ValueError if ``run_options`` cannot be passed to a delegated
+    agent's ``run()``: a reserved key, or one that ``run()`` does not accept.
+
+    The check is against ``agent.run`` (``Agent.run`` when no agent is
+    given), so it holds for an agent whose ``run()`` takes more.
+    """
+    if not run_options:
+        return
+    reserved = RESERVED_RUN_OPTIONS & set(run_options)
+    if reserved:
+        raise ValueError(
+            f"run_options cannot set {sorted(reserved)}; the delegation sets them"
+        )
+    run = getattr(agent, "run", None)
+    if run is None:
+        from agentic.agent.agent import Agent
+
+        run = Agent.run
+    try:
+        parameters = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return
+    if any(p.kind is p.VAR_KEYWORD for p in parameters.values()):
+        return
+    unknown = set(run_options) - set(parameters)
+    if unknown:
+        accepted = sorted(set(parameters) - RESERVED_RUN_OPTIONS - {"self"})
+        raise ValueError(
+            f"run_options cannot set {sorted(unknown, key=str)}: the agent's run() "
+            f"does not accept them. It accepts {accepted}; a model setting such as "
+            "temperature belongs to the Agent itself"
+        )
 
 
 @dataclass
@@ -353,16 +391,15 @@ class DelegateTool(ToolDefinition):
     agent_id: str | None = None
     # Keyword arguments for the delegated agent's run(), such as its
     # fallback_model or timeout_seconds, so a delegated agent runs with the
-    # settings it has when it runs on its own. input, context, tools and
-    # max_steps are the delegation's own and cannot be set here.
+    # settings it has when it runs on its own. The keys in
+    # RESERVED_RUN_OPTIONS (input, session, context, tools, max_steps) and
+    # keys run() does not accept raise ValueError. The tool keeps a copy.
+    # A timeout_seconds ends this delegation only, not the run that delegates.
     run_options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        reserved = RESERVED_RUN_OPTIONS & set(self.run_options)
-        if reserved:
-            raise ValueError(
-                f"run_options cannot set {sorted(reserved)}; the delegation sets them"
-            )
+        self.run_options = dict(self.run_options or {})
+        validate_run_options(self.run_options, self.agent)
         if not self.input_schema:
             self.input_schema = {
                 "type": "object",
@@ -384,8 +421,15 @@ class DelegateTool(ToolDefinition):
             context = EC()
 
         agent_name = self.agent.name if self.agent else self.name
-        # Create child context (raises MaxDepthExceeded if at limit)
-        child_ctx = context.child_context(agent_name=agent_name, agent_id=self.agent_id)
+        # Create child context (raises MaxDepthExceeded if at limit). With a
+        # timeout the delegate's run sets its context's abort signal when the
+        # time is up, so it gets its own: the shared one would abort this run
+        # and every other delegate with it.
+        child_ctx = context.child_context(
+            agent_name=agent_name,
+            agent_id=self.agent_id,
+            own_abort_signal=bool(self.run_options.get("timeout_seconds")),
+        )
 
         context.emit_event(
             {
