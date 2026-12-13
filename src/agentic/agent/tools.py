@@ -318,6 +318,10 @@ class McpTool(ToolDefinition):
         )
 
 
+# Agent.run() arguments a delegation passes itself; run_options cannot set them.
+RESERVED_RUN_OPTIONS = frozenset({"input", "session", "context", "tools", "max_steps"})
+
+
 @dataclass
 class DelegateTool(ToolDefinition):
     """Delegates to a sub-agent, running a nested ReAct loop.
@@ -347,8 +351,18 @@ class DelegateTool(ToolDefinition):
     # delegated runs with their right agent_id. None when the caller
     # didn't register one (delegations from non-host code).
     agent_id: str | None = None
+    # Keyword arguments for the delegated agent's run(), such as its
+    # fallback_model or timeout_seconds, so a delegated agent runs with the
+    # settings it has when it runs on its own. input, context, tools and
+    # max_steps are the delegation's own and cannot be set here.
+    run_options: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
+        reserved = RESERVED_RUN_OPTIONS & set(self.run_options)
+        if reserved:
+            raise ValueError(
+                f"run_options cannot set {sorted(reserved)}; the delegation sets them"
+            )
         if not self.input_schema:
             self.input_schema = {
                 "type": "object",
@@ -388,6 +402,7 @@ class DelegateTool(ToolDefinition):
             context=child_ctx,
             tools=self.agent_tools if self.agent_tools else None,
             max_steps=self.max_steps,
+            **self.run_options,
         )
 
         context.emit_event(

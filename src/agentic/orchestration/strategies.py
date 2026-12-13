@@ -75,6 +75,7 @@ def _build_delegate_tools(
                 max_steps=entity.config.get("max_steps", 10),
                 on_run_complete=on_run_complete,
                 agent_id=entity.agent_id,
+                run_options=dict(entity.run_options or {}),
             )
     return tools
 
@@ -279,6 +280,7 @@ class SequentialEngine(StrategyEngine):
                     context=child_ctx,
                     tools=entity.agent_tools if entity.agent_tools else None,
                     max_steps=entity.config.get("max_steps", 10),
+                    **(entity.run_options or {}),
                 )
 
                 if on_delegate_complete is not None:
@@ -425,6 +427,7 @@ class ParallelEngine(StrategyEngine):
                     context=child_ctx,
                     tools=entity.agent_tools if entity.agent_tools else None,
                     max_steps=entity.config.get("max_steps", 10),
+                    **(entity.run_options or {}),
                 )
                 return agent_out, child_ctx
 
