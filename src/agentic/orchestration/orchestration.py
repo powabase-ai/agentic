@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from agentic.agent.tools import validate_run_options
+
 if TYPE_CHECKING:
     from agentic.agent.agent import Agent
     from agentic.agent.tools import ToolDefinition
@@ -30,6 +32,15 @@ class OrchestrationEntity:
     # ID so delegated runs can be persisted with the right agent_id.
     # None for callers that don't have one.
     agent_id: str | None = None
+    # Keyword arguments for the agent's run() (see DelegateTool.run_options).
+    # Checked here, where they are set, because only the supervisor strategy
+    # builds a DelegateTool. The entity keeps a copy.
+    run_options: dict[str, Any] | None = None
+
+    def __post_init__(self):
+        if self.run_options is not None:
+            self.run_options = dict(self.run_options)
+            validate_run_options(self.run_options, self.agent)
 
 
 class Orchestration:
@@ -80,8 +91,16 @@ class Orchestration:
         position: int | None = None,
         agent_tools: dict[str, ToolDefinition] | None = None,
         agent_id: str | None = None,
+        run_options: dict[str, Any] | None = None,
     ) -> None:
-        """Add an agent or tool entity to this orchestration."""
+        """Add an agent or tool entity to this orchestration.
+
+        ``run_options`` are keyword arguments for the agent's run() when the
+        orchestration runs it, such as ``fallback_model`` or ``timeout_seconds``.
+        A key the orchestration sets itself (``input``, ``session``,
+        ``context``, ``tools``, ``max_steps``) or one run() does not accept
+        raises ValueError. A ``timeout_seconds`` ends that agent's run only.
+        """
         entity = OrchestrationEntity(
             entity_type=entity_type,
             agent=agent,
@@ -91,6 +110,7 @@ class Orchestration:
             position=position,
             agent_tools=agent_tools,
             agent_id=agent_id,
+            run_options=run_options,
         )
         self.entities.append(entity)
 

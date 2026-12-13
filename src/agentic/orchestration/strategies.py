@@ -75,6 +75,7 @@ def _build_delegate_tools(
                 max_steps=entity.config.get("max_steps", 10),
                 on_run_complete=on_run_complete,
                 agent_id=entity.agent_id,
+                run_options=entity.run_options or {},
             )
     return tools
 
@@ -271,14 +272,21 @@ class SequentialEngine(StrategyEngine):
                     {"type": "sequential_step", "step": i, "agent": agent_name}
                 )
 
+                run_options = entity.run_options or {}
+                # A step with a timeout gets its own abort signal: its run
+                # sets it when the time is up, and the shared one would abort
+                # the whole orchestration.
                 child_ctx = context.child_context(
-                    agent_name=agent_name, agent_id=entity.agent_id
+                    agent_name=agent_name,
+                    agent_id=entity.agent_id,
+                    own_abort_signal=bool(run_options.get("timeout_seconds")),
                 )
                 agent_output = entity.agent.run(
                     input=current_input,
                     context=child_ctx,
                     tools=entity.agent_tools if entity.agent_tools else None,
                     max_steps=entity.config.get("max_steps", 10),
+                    **run_options,
                 )
 
                 if on_delegate_complete is not None:
@@ -417,14 +425,21 @@ class ParallelEngine(StrategyEngine):
                 parallel_input: str | list[dict] = input
 
             def run_agent(entity):
+                run_options = entity.run_options or {}
+                # An agent with a timeout gets its own abort signal: its run
+                # sets it when the time is up, and the shared one would stop
+                # the agents running beside it and the merge.
                 child_ctx = context.child_context(
-                    agent_name=entity.agent.name or "unnamed", agent_id=entity.agent_id
+                    agent_name=entity.agent.name or "unnamed",
+                    agent_id=entity.agent_id,
+                    own_abort_signal=bool(run_options.get("timeout_seconds")),
                 )
                 agent_out = entity.agent.run(
                     input=parallel_input,
                     context=child_ctx,
                     tools=entity.agent_tools if entity.agent_tools else None,
                     max_steps=entity.config.get("max_steps", 10),
+                    **run_options,
                 )
                 return agent_out, child_ctx
 

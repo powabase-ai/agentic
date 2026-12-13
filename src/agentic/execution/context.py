@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,6 +36,37 @@ class TokenBudget:
     def allocate_child(self) -> TokenBudget:
         """Give a child the remaining budget."""
         return TokenBudget(max_tokens=self.remaining)
+
+
+class _ChildAbortSignal(threading.Event):
+    """A child run's own abort signal: set when it is set itself or when its
+    parent's is. Setting it never sets the parent's."""
+
+    # How often wait() looks at the parent's signal.
+    _POLL_SECONDS = 0.05
+
+    def __init__(self, parent: threading.Event) -> None:
+        super().__init__()
+        self._parent = parent
+
+    def is_set(self) -> bool:
+        return super().is_set() or self._parent.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        # The parent's Event cannot wake a waiter on this one, so wait in
+        # slices and look at the parent between them.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if self._parent.is_set():
+                return True
+            if deadline is None:
+                slice_seconds = self._POLL_SECONDS
+            else:
+                slice_seconds = min(self._POLL_SECONDS, deadline - time.monotonic())
+                if slice_seconds <= 0:
+                    return self.is_set()
+            if super().wait(slice_seconds):
+                return True
 
 
 @dataclass
@@ -105,15 +137,29 @@ class ExecutionContext:
         return self.abort_signal is not None and self.abort_signal.is_set()
 
     def child_context(
-        self, *, agent_name: str | None = None, agent_id: str | None = None
+        self,
+        *,
+        agent_name: str | None = None,
+        agent_id: str | None = None,
+        own_abort_signal: bool = False,
     ) -> ExecutionContext:
         """Create a context for a sub-agent execution.
 
         ``agent_name`` and ``agent_id`` name the agent the child runs; every
         event it emits carries them.
+
+        The child shares this context's ``abort_signal`` unless
+        ``own_abort_signal`` is true. It then gets a signal of its own that is
+        also set when this context's is, so aborting this context still stops
+        the child, and aborting the child stops nothing else. A child whose
+        run may abort itself needs one: ``Agent.run(timeout_seconds=...)``
+        sets its context's signal when the time is up.
         """
         if self.depth >= self.max_depth:
             raise MaxDepthExceeded(f"Max orchestration depth {self.max_depth} reached")
+        abort_signal = self.abort_signal
+        if own_abort_signal and abort_signal is not None:
+            abort_signal = _ChildAbortSignal(abort_signal)
         return ExecutionContext(
             execution_id=str(uuid.uuid4()),
             session_id=self.session_id,
@@ -128,7 +174,7 @@ class ExecutionContext:
             on_event=self.on_event,
             session_history=self.session_history,
             metadata=self.metadata,
-            abort_signal=self.abort_signal,
+            abort_signal=abort_signal,
         )
 
     def _stamp(self, event: dict[str, Any]) -> None:
