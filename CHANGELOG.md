@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.0](https://github.com/powabase-ai/agentic/compare/v0.11.2...v0.12.0) (2026-12-13)
+
+
+### Features
+
+* delegated agents run with their own run options ([#67](https://github.com/powabase-ai/agentic/issues/67)) ([86e5547](https://github.com/powabase-ai/agentic/commit/86e5547b4a733f2743bcd704dac8979bcadc762b))
+* events name the execution and delegated agent that emitted them ([#66](https://github.com/powabase-ai/agentic/issues/66)) ([fbfb455](https://github.com/powabase-ai/agentic/commit/fbfb455631cb9ffa10d4e9f7072dba15793ff7c4))
+
 ## [0.11.2](https://github.com/powabase-ai/agentic/compare/v0.11.1...v0.11.2) (2026-12-10)
 
 
