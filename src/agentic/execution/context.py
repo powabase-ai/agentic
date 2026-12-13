@@ -57,6 +57,11 @@ class ExecutionContext:
     depth: int = 0
     max_depth: int = 3
 
+    # The delegated agent this context runs, when an orchestration started it:
+    # its name and the host's id for it (None at the top level).
+    agent_name: str | None = None
+    agent_id: str | None = None
+
     # Event persistence callback
     on_event: Callable[[dict[str, Any]], None] | None = None
 
@@ -99,8 +104,14 @@ class ExecutionContext:
         """Check if the execution has been aborted."""
         return self.abort_signal is not None and self.abort_signal.is_set()
 
-    def child_context(self) -> ExecutionContext:
-        """Create a context for a sub-agent execution."""
+    def child_context(
+        self, *, agent_name: str | None = None, agent_id: str | None = None
+    ) -> ExecutionContext:
+        """Create a context for a sub-agent execution.
+
+        ``agent_name`` and ``agent_id`` name the agent the child runs; every
+        event it emits carries them.
+        """
         if self.depth >= self.max_depth:
             raise MaxDepthExceeded(f"Max orchestration depth {self.max_depth} reached")
         return ExecutionContext(
@@ -112,17 +123,39 @@ class ExecutionContext:
             budget=self.budget.allocate_child() if self.budget else None,
             depth=self.depth + 1,
             max_depth=self.max_depth,
+            agent_name=agent_name,
+            agent_id=agent_id,
             on_event=self.on_event,
             session_history=self.session_history,
             metadata=self.metadata,
             abort_signal=self.abort_signal,
         )
 
+    def _stamp(self, event: dict[str, Any]) -> None:
+        """Name the execution that emitted ``event``: its id and depth, and
+        for a delegated agent its name and id. Contexts share one ``on_event``
+        down an orchestration, so without this a consumer cannot tell whose
+        event it is.
+
+        These four keys always mean the emitter, so no event of this library
+        sets one itself: an event about another execution names it with a
+        key of its own (``child_execution_id``, ``child_agent_id``). A key
+        the event already has is kept, which leaves a host's own events as
+        the host wrote them.
+        """
+        event.setdefault("execution_id", self.execution_id)
+        event.setdefault("depth", self.depth)
+        if self.agent_name is not None:
+            event.setdefault("agent_name", self.agent_name)
+        if self.agent_id is not None:
+            event.setdefault("agent_id", self.agent_id)
+
     def emit_event(self, event: dict[str, Any]) -> None:
         """Emit an event via the on_event callback if set."""
         self._event_seq += 1
         event["seq"] = self._event_seq
         event.setdefault("ts", datetime.now(UTC).isoformat())
+        self._stamp(event)
         if self.on_event is not None:
             self.on_event(event)
 
@@ -133,6 +166,7 @@ class ExecutionContext:
         ordering and timing aren't consumed downstream. Saves a datetime.now()
         per event on streaming runs of reasoning models.
         """
+        self._stamp(event)
         if self.on_event is not None:
             self.on_event(event)
 
@@ -149,6 +183,8 @@ class ExecutionContext:
             budget=self.budget,
             depth=self.depth,
             max_depth=self.max_depth,
+            agent_name=self.agent_name,
+            agent_id=self.agent_id,
             on_event=self.on_event,
             session_history=self.session_history,
             abort_signal=self.abort_signal,

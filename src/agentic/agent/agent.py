@@ -1558,8 +1558,8 @@ class Agent:
                     # never shows a trailing end-of-turn token or tool-call
                     # markup that the run's answer would not contain.
                     answer_filter = StreamingAnswerFilter(
-                        lambda d: context.emit_delta_event(
-                            {"type": "content_delta", "delta": d}
+                        lambda d, _step=step: context.emit_delta_event(
+                            {"type": "content_delta", "step": _step, "delta": d}
                         )
                     )
                     try:
@@ -1970,9 +1970,6 @@ class Agent:
                     context.emit_event(
                         {
                             "type": "doom_loop_warning",
-                            # A sub-agent shares its parent's on_event; the
-                            # id says which run warned.
-                            "execution_id": context.execution_id,
                             "step": step,
                             "tool_name": repeated_tool,
                             "repeats": 3,

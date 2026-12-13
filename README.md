@@ -179,6 +179,21 @@ Container for conversation history. Pass a session to `run()` to include previou
 
 Runtime context carrying `execution_id`, `session_id`, and custom metadata. Created automatically or can be provided explicitly.
 
+Set `on_event` to receive a run's events as dicts. Every context of an orchestration shares that one callback, so the supervisor's and every delegated agent's events arrive on one stream, and each event says who emitted it:
+
+| Key | On | Meaning |
+|---|---|---|
+| `execution_id` | every event | The `execution_id` of the context that emitted it. |
+| `depth` | every event | `0` for the run the host started, `1` for an agent it delegated to, `2` for that agent's own delegate, and so on. |
+| `agent_name` | a delegated agent's events | The name of the agent that emitted it. Absent on the top-level run's events. |
+| `agent_id` | a delegated agent's events | The host's id for that agent. Absent on the top-level run's events, and when the agent was registered without an id. |
+
+These four keys always describe the emitter. `delegation_started` and `delegation_completed` are emitted by the run that delegates, so they carry that run's stamp, and name the delegate with keys of their own: `agent` (its name), `child_agent_id` (its id, `null` when it has none) and `child_execution_id` (the `execution_id` on the delegate's events). No event of the library sets a stamped key itself. An event your own tool emits with one of them already set keeps your value, so use other key names for anything that is not the emitter.
+
+`context.child_context(agent_name=..., agent_id=...)` creates the context of a sub-agent run: one level deeper, with the same `on_event`. The two optional arguments name the agent it runs and are what its events carry. `DelegateTool` and the sequential and parallel strategies pass the agent's name and the id it was registered with (`DelegateTool(agent_id=...)`, `Orchestration.add_entity(..., agent_id=...)`); the parallel strategy's merge step runs in the orchestration's own context, so its events are top-level.
+
+`content_delta` and `reasoning_delta` events also carry the `step` they belong to.
+
 See [docs/CONCEPTS.md](docs/CONCEPTS.md) for detailed documentation.
 
 ## Project Structure
