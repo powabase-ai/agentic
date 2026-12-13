@@ -310,7 +310,7 @@ def _run_with_fallback(fallback_model):
     assert output.status.is_success()
     assert completion.call_count == 3
     dropped = [
-        {k: v for k, v in e.items() if k not in ("seq", "ts")}
+        {k: v for k, v in e.items() if k not in ("seq", "ts", "execution_id", "depth")}
         for e in events
         if e.get("type") == _EVENT
     ]

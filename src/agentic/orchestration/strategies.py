@@ -271,7 +271,9 @@ class SequentialEngine(StrategyEngine):
                     {"type": "sequential_step", "step": i, "agent": agent_name}
                 )
 
-                child_ctx = context.child_context()
+                child_ctx = context.child_context(
+                    agent_name=agent_name, agent_id=entity.agent_id
+                )
                 agent_output = entity.agent.run(
                     input=current_input,
                     context=child_ctx,
@@ -415,7 +417,9 @@ class ParallelEngine(StrategyEngine):
                 parallel_input: str | list[dict] = input
 
             def run_agent(entity):
-                child_ctx = context.child_context()
+                child_ctx = context.child_context(
+                    agent_name=entity.agent.name or "unnamed", agent_id=entity.agent_id
+                )
                 agent_out = entity.agent.run(
                     input=parallel_input,
                     context=child_ctx,

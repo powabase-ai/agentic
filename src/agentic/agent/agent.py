@@ -1558,8 +1558,8 @@ class Agent:
                     # never shows a trailing end-of-turn token or tool-call
                     # markup that the run's answer would not contain.
                     answer_filter = StreamingAnswerFilter(
-                        lambda d: context.emit_delta_event(
-                            {"type": "content_delta", "delta": d}
+                        lambda d, _step=step: context.emit_delta_event(
+                            {"type": "content_delta", "step": _step, "delta": d}
                         )
                     )
                     try:
