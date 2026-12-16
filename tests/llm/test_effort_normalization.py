@@ -40,10 +40,12 @@ from agentic.llm.routing import (
         ("gpt-5.6", "minimal", "low"),
         ("gpt-6-luna", "none", "none"),
         ("gpt-6.1-sol", "max", "max"),
-        ("gpt-5", "minimal", "minimal"),
-        ("gpt-5", "xhigh", "high"),
+        # OpenAI shut gpt-5 and o3 down (they now run as gpt-5.4, see
+        # test_retired_models); Azure still serves them under these names.
+        ("azure/gpt-5", "minimal", "minimal"),
+        ("azure/gpt-5", "xhigh", "high"),
         ("azure/gpt-5-mini", "minimal", "minimal"),
-        ("o3", "max", "high"),
+        ("azure/o3", "max", "high"),
         ("openai/responses/gpt-5.5", "minimal", "low"),
         # Kimi K3 takes low/high/max only; medium rounds up, not down.
         ("openrouter/moonshotai/kimi-k3", "medium", "high"),
@@ -103,8 +105,8 @@ def test_none_sends_no_effort_where_reasoning_can_be_switched_off(model):
         # Kimi K3 reasons on every provider, not just OpenRouter.
         ("moonshot/kimi-k3", "low"),
         ("gpt-6-astra", "low"),
-        ("gpt-5", "minimal"),
-        ("o3", "low"),
+        ("azure/gpt-5", "minimal"),
+        ("azure/o3", "low"),
     ],
 )
 def test_none_on_a_model_that_always_reasons_is_its_weakest_level(model, expected):
@@ -187,7 +189,7 @@ def test_reasoning_call_kwargs_with_unrecognized_effort_sends_nothing():
         ("gpt-5.6", None),
         ("gpt-5.6", "high"),
         ("openai/responses/gpt-6-astra", "low"),
-        ("o3", None),
+        ("azure/o3", None),
         # Budget-based Claude thinking is incompatible with a temperature.
         ("claude-haiku-4-5", "medium"),
         ("claude-sonnet-4-5", "high"),

@@ -1,8 +1,11 @@
 """A model the provider has shut down keeps working through its replacement.
 
-OpenAI shut ``gpt-5-mini`` down on 2026-12-11: a call naming it now fails
-with a 404. Agents, knowledge-base configs and stored settings that name it
-run ``gpt-5.4-mini`` instead, the replacement the project chose.
+OpenAI shut ``gpt-5-mini`` down on 2026-12-11, with gpt-5, gpt-5-nano,
+gpt-5-pro, o3 and o3-pro; o1, o1-pro, o3-mini, o4-mini, gpt-4.1-nano and the
+GPT-4 and GPT-3.5 chat models went on 2026-10-23. A call naming one now fails
+with a 404. Agents, knowledge-base configs and stored settings that name one
+run the gpt-5.4 model of its tier instead (``gpt-5-mini`` runs
+``gpt-5.4-mini``).
 
 Two mechanisms, both covered here:
 
@@ -51,6 +54,99 @@ MESSAGES = [{"role": "user", "content": "x"}]
 def test_gpt_5_mini_is_replaced_by_gpt_5_4_mini():
     assert REPLACEMENTS["gpt-5-mini"] == "gpt-5.4-mini"
     assert REPLACEMENTS["gpt-5-mini-2025-08-07"] == "gpt-5.4-mini"
+
+
+# Every other general-purpose chat model OpenAI shut down on 2026-10-23 or
+# 2026-12-11 runs the gpt-5.4 model of its tier: flagship and o-series
+# reasoning -> gpt-5.4, pro -> gpt-5.4-pro, small reasoning and gpt-3.5 ->
+# gpt-5.4-mini, nano -> gpt-5.4-nano.
+@pytest.mark.parametrize(
+    "retired, replacement",
+    [
+        ("gpt-5", "gpt-5.4"),
+        ("gpt-5-2025-08-07", "gpt-5.4"),
+        ("o3", "gpt-5.4"),
+        ("o3-2025-04-16", "gpt-5.4"),
+        ("o1", "gpt-5.4"),
+        ("o1-2024-12-17", "gpt-5.4"),
+        ("gpt-4", "gpt-5.4"),
+        ("gpt-4-0613", "gpt-5.4"),
+        ("gpt-4-turbo", "gpt-5.4"),
+        ("gpt-4-turbo-2024-04-09", "gpt-5.4"),
+        ("gpt-4o-2024-05-13", "gpt-5.4"),
+        ("gpt-5-pro", "gpt-5.4-pro"),
+        ("gpt-5-pro-2025-10-06", "gpt-5.4-pro"),
+        ("o3-pro", "gpt-5.4-pro"),
+        ("o3-pro-2025-06-10", "gpt-5.4-pro"),
+        ("o1-pro", "gpt-5.4-pro"),
+        ("o1-pro-2025-03-19", "gpt-5.4-pro"),
+        ("o3-mini", "gpt-5.4-mini"),
+        ("o3-mini-2025-01-31", "gpt-5.4-mini"),
+        ("o4-mini", "gpt-5.4-mini"),
+        ("o4-mini-2025-04-16", "gpt-5.4-mini"),
+        ("gpt-3.5-turbo", "gpt-5.4-mini"),
+        ("gpt-3.5-turbo-0125", "gpt-5.4-mini"),
+        ("gpt-5-nano", "gpt-5.4-nano"),
+        ("gpt-5-nano-2025-08-07", "gpt-5.4-nano"),
+        ("gpt-4.1-nano", "gpt-5.4-nano"),
+        ("gpt-4.1-nano-2025-04-14", "gpt-5.4-nano"),
+    ],
+)
+def test_each_shut_down_model_runs_the_gpt_5_4_model_of_its_tier(retired, replacement):
+    assert REPLACEMENTS[retired] == replacement
+
+
+# Names litellm marks shut down that are not general-purpose chat models:
+# each has its own successor line and no agentic default or picker names one.
+_NOT_MAPPED_MARKERS = ("latest", "codex", "deep-research", "audio", "search", "ft:")
+
+
+def test_every_chat_model_litellm_marks_shut_down_has_a_replacement():
+    """Checked against the cost map bundled with the pinned litellm (the
+    suite sets LITELLM_LOCAL_MODEL_COST_MAP), for shut-down dates up to
+    2026-12-11, so the set does not move with the calendar."""
+    shut_down = {
+        name
+        for name, entry in litellm.model_cost.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") in ("chat", "responses")
+        and (entry.get("deprecation_date") or "9999") <= "2026-12-11"
+        and not any(marker in name for marker in _NOT_MAPPED_MARKERS)
+    }
+    assert shut_down, "the bundled cost map lists no shut-down models"
+    assert sorted(shut_down - set(REPLACEMENTS)) == []
+
+
+def test_no_replacement_is_itself_retired():
+    assert set(REPLACEMENTS.values()) & set(REPLACEMENTS) == set()
+
+
+@pytest.mark.parametrize(
+    "name, target",
+    [
+        ("o3", "gpt-5.4"),
+        ("openai/responses/o3", "openai/responses/gpt-5.4"),
+        ("openai/gpt-5-nano", "openai/gpt-5.4-nano"),
+        ("openai/responses/gpt-5-pro", "openai/responses/gpt-5.4-pro"),
+    ],
+)
+def test_the_alias_covers_every_retired_model(name, target):
+    assert litellm.model_alias_map[name] == target
+
+
+@pytest.mark.parametrize(
+    "name, effort, sent",
+    [
+        # gpt-5 and gpt-5-nano took "minimal"; their replacements start at
+        # "low" (or switch reasoning off at "none").
+        ("gpt-5", "minimal", "low"),
+        ("gpt-5-nano", "minimal", "low"),
+        ("o3", "high", "high"),
+        ("o4-mini", "medium", "medium"),
+    ],
+)
+def test_a_retired_reasoning_model_takes_its_replacements_effort(name, effort, sent):
+    assert normalize_reasoning_effort(effort, name) == sent
 
 
 @pytest.mark.parametrize(
@@ -322,3 +418,63 @@ def test_a_kb_call_at_effort_minimal_runs_the_replacement_at_its_weakest_level(
     assert url.endswith("/v1/responses")
     assert body["model"] == "gpt-5.4-mini"
     assert body["reasoning"]["effort"] == "low"
+
+
+# --- the rest of agentic looks a retired name up as its replacement -------
+# Context window, output ceiling, structured output, parallel tool calls and
+# the agent's effort precheck all read litellm's model map; a retired name
+# must get the replacement's entry there, not the shut-down model's.
+
+
+def test_context_window_is_the_replacements():
+    from agentic.agent import model_registry
+
+    with patch.object(model_registry, "_openrouter_registry", return_value={}):
+        assert model_registry.resolve_context_window(
+            "gpt-4"
+        ) == model_registry.resolve_context_window("gpt-5.4")
+
+
+def test_compaction_output_ceiling_is_the_replacements():
+    from agentic.agent.compaction import _model_output_ceiling
+
+    assert _model_output_ceiling("gpt-4") == _model_output_ceiling("gpt-5.4")
+
+
+def test_parallel_tool_calls_follow_the_replacement():
+    from agentic.llm.routing import supports_parallel_tool_calls
+
+    assert supports_parallel_tool_calls("gpt-5.4-mini") is True
+    assert supports_parallel_tool_calls("o4-mini") is True
+    assert supports_parallel_tool_calls("openai/responses/o3-mini") is True
+
+
+def test_the_agent_keeps_the_effort_asked_for_on_a_retired_name():
+    # gpt-4 never reasoned; gpt-5.4, which it runs as, does.
+    agent = Agent(model="gpt-4", reasoning_effort="low")
+    assert agent._effort_cache["gpt-4"] == "low"
+
+
+def test_doc2json_asks_a_retired_name_for_structured_output(monkeypatch):
+    from types import SimpleNamespace
+
+    from agentic.knowledge.indexing import doc2json
+
+    formats: list[dict] = []
+
+    async def fake_acompletion(**kwargs):
+        formats.append(kwargs["response_format"])
+        message = SimpleNamespace(content='{"summary": "s", "extraction": {}}')
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    monkeypatch.setattr(doc2json.litellm, "acompletion", fake_acompletion)
+    algorithm = doc2json.Doc2JSONAlgorithm(model="gpt-4")
+    schema = {"title": {"type": "string"}}
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(
+            algorithm._process_window("text", 0, 1, schema, {}, model="gpt-4")
+        )
+    finally:
+        loop.close()
+    assert [f["type"] for f in formats] == ["json_schema"]

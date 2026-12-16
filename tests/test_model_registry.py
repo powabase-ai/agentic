@@ -84,24 +84,26 @@ class TestResolveContextWindow:
             assert mr.resolve_context_window("claude-opus-4-8") == 1000000
 
     def test_bare_input_only_model_prefers_openrouter_total(self):
-        # GPT-5 is input-only: litellm reports max_input=272_000, but its real
+        # GPT-5.2 is input-only: litellm reports max_input=272_000, but its real
         # window is 400_000 total (output billed separately). OpenRouter's
         # context_length carries the total; preferring it recovers the ~128k of
         # context litellm's input ceiling hides.
         with (
             patch.object(
-                mr, "_fetch_openrouter_registry", return_value={"openai/gpt-5": 400_000}
+                mr,
+                "_fetch_openrouter_registry",
+                return_value={"openai/gpt-5.2": 400_000},
             ),
             patch.object(
                 mr.litellm,
                 "get_llm_provider",
-                return_value=("gpt-5", "openai", None, None),
+                return_value=("gpt-5.2", "openai", None, None),
             ),
             patch.object(
                 mr.litellm, "get_model_info", return_value={"max_input_tokens": 272_000}
             ),
         ):
-            assert mr.resolve_context_window("gpt-5") == 400_000
+            assert mr.resolve_context_window("gpt-5.2") == 400_000
 
     def test_bare_model_missing_from_openrouter_falls_back_to_litellm(self):
         # Provider resolves but the derived id isn't in the registry (name-format

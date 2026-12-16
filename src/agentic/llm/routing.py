@@ -612,9 +612,11 @@ def supports_parallel_tool_calls(model: str) -> bool:
 
     ``model`` is the model a request is sent under: for an OpenAI reasoning
     model, the routed ``openai/responses/<model>`` form. False for anything
-    but a non-empty string."""
+    but a non-empty string. A retired model name answers as its replacement
+    (``agentic.llm.retired_models``)."""
     if not isinstance(model, str) or not model:
         return False
+    model = resolve_retired(model)
     if _openai_like_provider(model) is not None:
         return True
     if model.startswith("azure/"):

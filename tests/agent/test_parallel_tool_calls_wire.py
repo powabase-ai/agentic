@@ -67,12 +67,17 @@ def _scripted(answers: list[dict]):
     return sent, patch.object(httpx.Client, "send", send)
 
 
-@pytest.mark.parametrize("model", ["o3-mini", "o4-mini"])
+# OpenAI shut o3-mini and o4-mini down: under those names an OpenAI call now
+# runs gpt-5.4-mini (see test_retired_models). Azure still serves them.
+@pytest.mark.parametrize("model", ["azure/o3-mini", "azure/o4-mini"])
 def test_an_o_series_run_goes_out_without_the_setting(monkeypatch, model):
-    """litellm lists no parallel_tool_calls for the o-series and raises
-    UnsupportedParamsError before sending anything; the run must not fail."""
+    """The o-series takes no parallel_tool_calls (litellm raises
+    UnsupportedParamsError on OpenAI before sending anything); the run must
+    not fail."""
     monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    monkeypatch.setenv("AZURE_API_KEY", "azure-test-not-real")
+    monkeypatch.setenv("AZURE_API_BASE", "https://example.openai.azure.com")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
     sent, p = _scripted(
         [_openai_reply(model, tool_call=True), _openai_reply(model, tool_call=False)]
     )
