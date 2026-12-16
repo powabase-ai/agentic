@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.1](https://github.com/powabase-ai/agentic/compare/v0.12.0...v0.12.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* names of OpenAI models shut down in Oct/Dec 2026 run their gpt-5.4 replacement; defaults move to gpt-5.4-mini ([#69](https://github.com/powabase-ai/agentic/issues/69)) ([b5163c7](https://github.com/powabase-ai/agentic/commit/b5163c7b35392965f019bd1d9e4fcabe2bb6c938))
+
 ## [0.12.0](https://github.com/powabase-ai/agentic/compare/v0.11.2...v0.12.0) (2026-12-13)
 
 
