@@ -21,6 +21,7 @@ from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from agentic.agent.cache import add_cache_breakpoints
 from agentic.agent.model_registry import resolve_context_window
 from agentic.agent.normalization import normalize_messages
+from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.routing import _quiet_litellm, api_key_kwargs
 from agentic.llm.setup import PROVIDER_MAX_REQUEST_BYTES
 
@@ -988,10 +989,11 @@ def _model_output_ceiling(model: str) -> int | None:
 
     Backed by LiteLLM's model map. Any lookup failure (unmapped model) or a
     missing value means the caller applies no cap — this is a safety
-    reduction, not a source of truth to fail loudly over.
+    reduction, not a source of truth to fail loudly over. A retired model
+    name gets its replacement's ceiling (``agentic.llm.retired_models``).
     """
     try:
-        info = get_model_info(model)
+        info = get_model_info(resolve_retired(model))
     except Exception:
         return None
     ceiling = info.get("max_output_tokens") or info.get("max_tokens")

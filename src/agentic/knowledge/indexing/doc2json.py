@@ -39,6 +39,7 @@ from agentic.knowledge.model_config import (
     DOC2JSON_USE_IMAGES,
 )
 from agentic.knowledge.models import IndexingConfig
+from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.routing import api_key_kwargs, reasoning_call_kwargs
 
 logger = logging.getLogger(__name__)
@@ -287,7 +288,8 @@ Analyze the page images below and extract the relevant information."""
 
         # Use structured output if supported
         response_format = None
-        if supports_response_schema(model=model):
+        # A retired model name answers as its replacement.
+        if supports_response_schema(model=resolve_retired(model)):
             response_format = {
                 "type": "json_schema",
                 "json_schema": {
@@ -665,7 +667,8 @@ Return a JSON object with exactly two keys:
 
         # Use structured output if supported
         response_format = None
-        if supports_response_schema(model=model):
+        # A retired model name answers as its replacement.
+        if supports_response_schema(model=resolve_retired(model)):
             response_format = {
                 "type": "json_schema",
                 "json_schema": {

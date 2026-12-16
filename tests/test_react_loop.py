@@ -952,10 +952,12 @@ class TestParallelToolCalls:
     @pytest.mark.parametrize(
         "model",
         [
-            "o3",
-            "o3-mini",
-            "o4-mini",
-            "o3-pro",
+            # OpenAI's own o-series ids now run as gpt-5.4 models (see
+            # test_retired_models); Azure still serves the o-series.
+            "azure/o3",
+            "azure/o3-mini",
+            "azure/o4-mini",
+            "azure/o3-pro",
             "ollama_chat/llama3",
             "cohere_chat/command-r",
         ],
@@ -987,11 +989,11 @@ class TestParallelToolCalls:
         calls = self._calls(
             mock_litellm,
             monkeypatch,
-            model="o3",
+            model="azure/o3",
             reasoning_effort="high",
             parallel_tool_calls=False,
         )
-        assert calls[0]["model"] == "openai/responses/o3"
+        assert calls[0]["model"] == "azure/responses/o3"
         assert all("parallel_tool_calls" not in kwargs for kwargs in calls)
 
     @patch("agentic.agent.agent.litellm")

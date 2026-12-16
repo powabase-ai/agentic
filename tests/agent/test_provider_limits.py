@@ -248,14 +248,9 @@ def test_models_that_take_parallel_tool_calls(model):
 @pytest.mark.parametrize(
     "model",
     [
-        # litellm raises UnsupportedParamsError for these, 0 requests sent.
-        "o3",
-        "o3-mini",
-        "o4-mini",
-        "o3-pro",
-        "openai/responses/o3",
         # litellm lists it for every Azure model; the o-series does not take
-        # it on OpenAI.
+        # it on OpenAI. (OpenAI's own o-series ids now run as gpt-5.4 models,
+        # which do: see test_retired_models.)
         "azure/o1",
         "azure/o3",
         "azure/o3-mini",

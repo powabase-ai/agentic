@@ -24,6 +24,8 @@ import time
 import httpx
 import litellm
 
+from agentic.llm.retired_models import resolve as resolve_retired
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONTEXT_WINDOW = 128_000
@@ -208,7 +210,11 @@ def _warn_once(key: str, msg: str, *args: object) -> None:
 
 
 def resolve_context_window(model: str) -> int:
-    """Resolve a model's context window. See module docstring for order."""
+    """Resolve a model's context window. See module docstring for order.
+
+    A retired model name gets its replacement's window
+    (``agentic.llm.retired_models``)."""
+    model = resolve_retired(model)
     is_openrouter = model.startswith("openrouter/")
     if is_openrouter:
         stripped = model[len("openrouter/") :]

@@ -56,6 +56,7 @@ from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
 from agentic.llm.answer_markup import StreamingAnswerFilter, clean_final_answer
 from agentic.llm.reasoning_extractor import extract_reasoning_artifact
+from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.routing import (
     accepts_tool_choice_none,
     api_key_kwargs,
@@ -640,7 +641,8 @@ class Agent:
         if self._requested_effort is None:
             return None
         try:
-            supports = litellm.supports_reasoning(model=model)
+            # A retired model name answers as its replacement.
+            supports = litellm.supports_reasoning(model=resolve_retired(model))
         except Exception:
             supports = False
         if supports:
