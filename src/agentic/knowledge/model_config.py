@@ -13,10 +13,10 @@ to match.
 import os
 
 # Indexing: tree building, ToC detection, summary generation, section splitting
-PAGEINDEX_INDEXING_MODEL = "gpt-5-mini"
+PAGEINDEX_INDEXING_MODEL = "gpt-5.4-mini"
 
 # Retrieval: LLM-based document selection and node selection (tree search)
-PAGEINDEX_RETRIEVAL_MODEL = "gpt-5-mini"
+PAGEINDEX_RETRIEVAL_MODEL = "gpt-5.4-mini"
 
 
 # =============================================================================
@@ -128,7 +128,7 @@ RERANKER_CANDIDATE_COUNT = 20
 # =============================================================================
 # Query Enrichment defaults
 # =============================================================================
-QUERY_ENRICHMENT_DEFAULT_MODEL = "gpt-5-mini"
+QUERY_ENRICHMENT_DEFAULT_MODEL = "gpt-5.4-mini"
 QUERY_ENRICHMENT_TEMPERATURE = 0
 QUERY_ENRICHMENT_MAX_TOKENS = None  # No limit by default
 
@@ -137,7 +137,7 @@ QUERY_ENRICHMENT_MAX_TOKENS = None  # No limit by default
 # =============================================================================
 
 # Default LLM model for metadata field extraction during enrichment.
-METADATA_ENRICHMENT_DEFAULT_MODEL = "gpt-5-mini"
+METADATA_ENRICHMENT_DEFAULT_MODEL = "gpt-5.4-mini"
 
 # Maximum input characters for item text sent to the enrichment LLM (text-only path).
 # 0 means no truncation — the full item text is sent to the model.
@@ -169,7 +169,7 @@ METADATA_ENRICHMENT_MAX_RETRIES = 3
 # =============================================================================
 # Full Document strategy defaults
 # =============================================================================
-FULLDOC_SUMMARY_MODEL = "gpt-5-mini"
+FULLDOC_SUMMARY_MODEL = "gpt-5.4-mini"
 FULLDOC_SUMMARY_INPUT_CHARS = 128_000  # ~32K tokens at ~4 chars/token
 FULLDOC_SUMMARY_MAX_TOKENS = 8000
 FULLDOC_EMBEDDING_MODEL = "text-embedding-3-small"
@@ -181,11 +181,11 @@ FULLDOC_EMBEDDING_MODEL = "text-embedding-3-small"
 
 # LLM model for ToC building (tree structure, section splitting, summary generation).
 # Uses the same model as PageIndex since the ToC pipeline is shared.
-GRAPHINDEX_INDEXING_MODEL = "gpt-5-mini"
+GRAPHINDEX_INDEXING_MODEL = "gpt-5.4-mini"
 
 # LLM model for internal referenced_nodes enrichment.
 # Identifies cross-section references within each document during indexing.
-GRAPHINDEX_ENRICHMENT_MODEL = "gpt-5-mini"
+GRAPHINDEX_ENRICHMENT_MODEL = "gpt-5.4-mini"
 
 # Embedding model for node summary embeddings.
 # Summaries + metadata are embedded for vector similarity retrieval.
@@ -226,7 +226,7 @@ CHUNK_EMBED_DEFAULT_OVERLAP = 50
 # =============================================================================
 # LLM model for sliding window extraction (summary + JSON extraction)
 # Must be multimodal-capable when use_images=True
-DOC2JSON_EXTRACTION_MODEL = "gpt-5-mini"
+DOC2JSON_EXTRACTION_MODEL = "gpt-5.4-mini"
 
 # Embedding model for summary embeddings
 DOC2JSON_EMBEDDING_MODEL = "text-embedding-3-small"

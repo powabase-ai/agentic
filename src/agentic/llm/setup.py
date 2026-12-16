@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 
 litellm.modify_params = True
 
+# Names of models a provider has shut down run as their replacement.
+from agentic.llm.retired_models import install_aliases  # noqa: E402
+
+install_aliases()
+
 # Models released after the cost map bundled with the pinned litellm
 # (1.103.2) was cut: claude-opus-5-5, claude-sonnet-5-5, gpt-6-luna,
 # gpt-6-sol and gpt-6.1-sol. litellm only picks up a brand-new model when its own runtime

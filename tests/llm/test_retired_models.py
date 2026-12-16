@@ -73,9 +73,17 @@ def test_a_call_naming_the_retired_model_runs_the_replacement(sent_models, name)
 
 
 def test_an_async_call_runs_the_replacement_too(sent_models):
-    response = asyncio.run(
-        litellm.acompletion(model="gpt-5-mini", messages=MESSAGES, mock_response="ok")
-    )
+    # A private loop: asyncio.run would leave no current loop behind, which
+    # later tests that call asyncio.get_event_loop() depend on.
+    loop = asyncio.new_event_loop()
+    try:
+        response = loop.run_until_complete(
+            litellm.acompletion(
+                model="gpt-5-mini", messages=MESSAGES, mock_response="ok"
+            )
+        )
+    finally:
+        loop.close()
     assert response.model == "gpt-5.4-mini"
 
 
@@ -96,5 +104,7 @@ def test_no_default_names_a_retired_model():
         for name, value in vars(model_config).items()
         if name.isupper() and isinstance(value, str)
     }
-    retired = [name for name, value in defaults.items() if value in retired_models.REPLACEMENTS]
+    retired = [
+        name for name, value in defaults.items() if value in retired_models.REPLACEMENTS
+    ]
     assert retired == []
