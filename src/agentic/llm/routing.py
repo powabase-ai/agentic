@@ -46,6 +46,7 @@ from litellm.router_utils.reasoning_effort_capability import (
 )
 from litellm.utils import get_optional_params
 
+from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.setup import OPENAI_LIKE_PROVIDER_KEY_ENVS, OPENAI_LIKE_PROVIDERS
 
 logger = logging.getLogger(__name__)
@@ -190,7 +191,11 @@ def _reasoning_capability(model: str) -> _ReasoningCapability | None:
       strength passes and ``none`` sends nothing.
     - OpenRouter's Kimi K3: low/high/max. Kimi K3 always reasons, on any
       provider.
+
+    A model the provider has shut down is looked up as its replacement
+    (``agentic.llm.retired_models``), which is what the call runs.
     """
+    model = resolve_retired(model)
     if model.lower() in _OPENROUTER_KIMI_K3:
         return _ReasoningCapability(_KIMI_K3_EFFORTS, always_reasons=True)
     lookup = model.replace("/responses/", "/", 1)
@@ -262,9 +267,13 @@ def normalize_reasoning_effort(reasoning_effort: str | None, model: str) -> str 
     - With no capability data for the model, the value passes through,
       except on a provider in ``OPENAI_LIKE_PROVIDERS`` (Berget, Lyceum),
       where only a model whose entry declares its levels gets an effort.
+
+    A retired model is normalized as its replacement (see
+    ``agentic.llm.retired_models``).
     """
     if reasoning_effort is None:
         return None
+    model = resolve_retired(model)
     effort = (
         reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) else None
     )
@@ -319,10 +328,12 @@ def sampling_call_kwargs(
     question is put to its own ``get_optional_params`` with ``drop_params``
     -- for the temperature alone, so nothing else in the request (tools,
     ``response_format``) can be dropped silently. When litellm can't answer,
-    the temperature is kept, as before.
+    the temperature is kept, as before. A retired model follows its
+    replacement's rule (see ``agentic.llm.retired_models``).
     """
     if temperature is None:
         return {}
+    model = resolve_retired(model)
     model_lower = model.lower()
     if "claude" in model_lower and _anthropic_reasoning_needs_summarized(model):
         # Claude 4.7+/5.x and Fable take no sampling parameters on any route;
@@ -380,12 +391,17 @@ def maybe_route_through_responses(model: str, reasoning_effort: str | None) -> s
         anthropic/...            + medium → unchanged
         gpt-4o                   + medium → unchanged (no reasoning support)
         openai/responses/gpt-5.4 + medium → unchanged (already routed)
+
+    A retired model is routed as its replacement would be (see
+    ``agentic.llm.retired_models``), under the name it was given: litellm's
+    alias map swaps the name on the wire.
     """
     if reasoning_effort is None:
         return model
     if "/responses/" in model:
         return model
-    if normalize_reasoning_effort(reasoning_effort, model) in (None, "none"):
+    lookup = resolve_retired(model)
+    if normalize_reasoning_effort(reasoning_effort, lookup) in (None, "none"):
         # No reasoning to bring back, and on the Responses route the effort
         # travels in extra_body, where litellm can't see that it resolves to
         # "none" -- so it would refuse a temperature the model accepts.
@@ -393,7 +409,7 @@ def maybe_route_through_responses(model: str, reasoning_effort: str | None) -> s
 
     # Resolve provider for bare or prefixed model names.
     try:
-        _, provider, _, _ = litellm.get_llm_provider(model)
+        _, provider, _, _ = litellm.get_llm_provider(lookup)
     except Exception:
         return model
 
@@ -401,7 +417,7 @@ def maybe_route_through_responses(model: str, reasoning_effort: str | None) -> s
         return model
 
     try:
-        if not litellm.supports_reasoning(model=model):
+        if not litellm.supports_reasoning(model=lookup):
             return model
     except Exception:
         return model
@@ -491,7 +507,11 @@ def reasoning_call_kwargs(reasoning_effort: str | None, model: str) -> dict:
     summarized thinking, so this is always on (no opt-in flag). litellm
     forwards `thinking`/`output_config` to the Anthropic wire unchanged
     (verified offline via get_optional_params on 1.90.1).
+
+    A retired model gets its replacement's kwargs (see
+    ``agentic.llm.retired_models``).
     """
+    model = resolve_retired(model)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort, model)
     if reasoning_effort is None:
         return {}

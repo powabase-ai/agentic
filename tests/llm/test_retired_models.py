@@ -286,7 +286,9 @@ def test_an_agent_at_effort_minimal_runs_the_replacement_at_its_weakest_level(
     assert "temperature" not in body
 
 
-def _run_kb_call(model, effort):
+def _run_kb_call(model, effort, monkeypatch):
+    # Knowledge-base calls take the deployment's key from the environment.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     init_reasoning_effort(effort)
     loop = asyncio.new_event_loop()
     try:
@@ -300,9 +302,9 @@ def _run_kb_call(model, effort):
 
 @pytest.mark.parametrize("model", ["gpt-5-mini", "openai/gpt-5-mini"])
 def test_a_kb_call_at_effort_none_runs_the_replacement_with_reasoning_off(
-    sent_requests, model
+    sent_requests, model, monkeypatch
 ):
-    _run_kb_call(model, "none")
+    _run_kb_call(model, "none", monkeypatch)
 
     url, body = sent_requests[0]
     assert url.endswith("/chat/completions")
@@ -312,9 +314,9 @@ def test_a_kb_call_at_effort_none_runs_the_replacement_with_reasoning_off(
 
 @pytest.mark.parametrize("model", ["gpt-5-mini", "openai/gpt-5-mini"])
 def test_a_kb_call_at_effort_minimal_runs_the_replacement_at_its_weakest_level(
-    sent_requests, model
+    sent_requests, model, monkeypatch
 ):
-    _run_kb_call(model, "minimal")
+    _run_kb_call(model, "minimal", monkeypatch)
 
     url, body = sent_requests[0]
     assert url.endswith("/v1/responses")
