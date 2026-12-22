@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/powabase-ai/agentic/compare/v0.13.0...v0.13.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** cap litellm below 1.109 ([#73](https://github.com/powabase-ai/agentic/issues/73)) ([5909e89](https://github.com/powabase-ai/agentic/commit/5909e896533e8d4c4c1c6515e47af623ed18e98f))
+
 ## [0.13.0](https://github.com/powabase-ai/agentic/compare/v0.12.1...v0.13.0) (2026-12-22)
 
 
