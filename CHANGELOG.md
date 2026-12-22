@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/powabase-ai/agentic/compare/v0.12.1...v0.13.0) (2026-12-22)
+
+
+### Features
+
+* **llm:** per-run provider keys scope ([#71](https://github.com/powabase-ai/agentic/issues/71)) ([e649bd4](https://github.com/powabase-ai/agentic/commit/e649bd46c48447aed69e98f0bdd38c647f7bdd31))
+
 ## [0.12.1](https://github.com/powabase-ai/agentic/compare/v0.12.0...v0.12.1) (2026-12-16)
 
 
