@@ -23,6 +23,7 @@ from agentic.knowledge.model_config import (
     CHUNK_EMBED_EMBEDDING_MODEL,
     EMBEDDING_MAX_TOKENS_PER_BATCH,
 )
+from agentic.llm.provider_keys import scoped_key_for_model
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,19 @@ class LiteLLMEmbedder(Embedder):
         self.provider_params = provider_params
 
         logger.info(f"Initialized LiteLLM embedder with model: {model}")
+
+    def _apply_scope_key(self, kwargs: dict[str, Any]) -> None:
+        """Set the call's key from the open
+        :func:`agentic.llm.provider_keys.provider_keys_scope`, if it covers
+        the model's provider. Applied last, so it wins over ``api_key`` and
+        any ``api_key`` in ``provider_params``. A call with an ``api_base``
+        (own or in ``provider_params``) keeps its own key: the scope's key is
+        for the provider's own endpoint and is never sent elsewhere."""
+        if kwargs.get("api_base"):
+            return
+        scoped = scoped_key_for_model(self.model)
+        if scoped is not None:
+            kwargs["api_key"] = scoped
 
     @property
     def dimensions(self) -> int:
@@ -164,6 +178,7 @@ class LiteLLMEmbedder(Embedder):
                 kwargs["dimensions"] = self._dimensions
             kwargs["num_retries"] = 3
             kwargs.update(self.provider_params)
+            self._apply_scope_key(kwargs)
 
             try:
                 response = litellm_embedding(**kwargs)

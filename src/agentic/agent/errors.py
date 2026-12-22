@@ -80,6 +80,7 @@ def classify_error(error: Exception | None) -> str | None:
         "AuthenticationError",
         "PermissionDeniedError",
         "MissingProviderKeyError",
+        "ProviderKeyScopeError",
     ):
         return "unrecoverable"
     # By type, before the text patterns below: litellm appends "time taken=<s>
@@ -105,6 +106,22 @@ def classify_error(error: Exception | None) -> str | None:
     if "server error" in msg or "500" in msg or "502" in msg or "503" in msg:
         return "model_error"
     return "unrecoverable"
+
+
+def is_key_rejection(error: Exception | None) -> bool:
+    """Whether ``error`` says the call's key cannot be used: the provider
+    refused it (401 / 403), or there was no usable key and nothing was sent
+    (``MissingProviderKeyError``, ``ProviderKeyScopeError``)."""
+    if error is None:
+        return False
+    if type(error).__name__ in (
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "MissingProviderKeyError",
+        "ProviderKeyScopeError",
+    ):
+        return True
+    return getattr(error, "status_code", None) in (401, 403)
 
 
 def is_request_too_large(error: Exception | None) -> bool:

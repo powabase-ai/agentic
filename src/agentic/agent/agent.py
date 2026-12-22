@@ -55,6 +55,13 @@ from agentic.execution.context import ExecutionContext
 from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
 from agentic.llm.answer_markup import StreamingAnswerFilter, clean_final_answer
+from agentic.llm.provider_keys import (
+    is_caller_key_rejection,
+    redact,
+    refuses_uncovered_fallback,
+    scope_iterator,
+    scoped_key_for_model,
+)
 from agentic.llm.reasoning_extractor import extract_reasoning_artifact
 from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.routing import (
@@ -595,7 +602,11 @@ class Agent:
                      to litellm, overriding env vars. Enables thread-safe
                      concurrent requests without os.environ mutation. It is
                      never sent to another provider: a run with this key does
-                     not fall back to a ``fallback_model`` of another provider.
+                     not fall back to a ``fallback_model`` of another provider,
+                     unless the run's ``provider_keys_scope`` has a key for
+                     that provider. A key that scope has for this model's
+                     provider replaces ``api_key`` on every call
+                     (``agentic.llm.provider_keys``).
             reasoning_effort: Optional reasoning effort hint (e.g. "low",
                      "medium", "high") forwarded to reasoning-capable models
                      via litellm. At construction time, this is checked
@@ -735,13 +746,38 @@ class Agent:
             ),
         )
 
+    @staticmethod
+    def _scope_covers(model: str) -> bool:
+        """Whether the open provider_keys_scope has a key for ``model``."""
+        try:
+            return scoped_key_for_model(model) is not None
+        except Exception:
+            return False
+
     def _may_fall_back_to(self, fallback_model: str) -> bool:
         """Whether the run may move onto ``fallback_model``: False when the
         agent has an explicit ``api_key`` and ``fallback_model`` is another
         provider's, since that key is for the agent's own model and would be
         sent to the other provider. Logged when False. A model litellm cannot
-        resolve does not count as another provider."""
+        resolve does not count as another provider. A fallback whose provider
+        the run's ``provider_keys_scope`` covers is allowed: it is sent with
+        the scope's key, not with ``api_key``. A scope opened with
+        ``refuse_uncovered_fallback`` refuses a fallback it does not cover
+        when it covers the agent's own model."""
+        if refuses_uncovered_fallback() and self._scope_covers(self.model):
+            if not self._scope_covers(fallback_model):
+                logger.warning(
+                    "model_fallback_skipped",
+                    extra={
+                        "model": self.model,
+                        "fallback_model": fallback_model,
+                        "reason": "fallback_provider_not_in_provider_keys_scope",
+                    },
+                )
+                return False
         if self.api_key is None:
+            return True
+        if self._scope_covers(fallback_model):
             return True
         own = _provider_of(self.model.replace("/responses/", "/", 1))
         other = _provider_of(fallback_model.replace("/responses/", "/", 1))
@@ -1622,7 +1658,7 @@ class Agent:
                                 }
                             )
                         context.emit_event(
-                            {"type": "error", "error": str(e), "step": step}
+                            {"type": "error", "error": redact(str(e)), "step": step}
                         )
                         raise
                 else:
@@ -2167,7 +2203,7 @@ class Agent:
                 status=ExecutionStatus.FAILED,
                 started_at=started_at,
                 completed_at=datetime.now(),
-                error=str(e),
+                error=redact(str(e)),
                 messages=self._build_messages(input, session),
                 reasoning_artifact=last_artifact,
                 reasoning_requested=reasoning_was_requested,
@@ -2256,7 +2292,7 @@ class Agent:
                 status=ExecutionStatus.FAILED,
                 started_at=started_at,
                 completed_at=datetime.now(),
-                error=str(e),
+                error=redact(str(e)),
                 messages=self._build_messages(input, session),
             )
 
@@ -2271,6 +2307,31 @@ class Agent:
     ) -> Generator[str, None, AgentOutput]:
         """Stream the agent's response, yielding content chunks; return an
         AgentOutput with the reasoning artifact populated.
+
+        A ``provider_keys_scope`` open when this is called stays in force for
+        the whole iteration, also when the generator is consumed after the
+        block has closed (``agentic.llm.provider_keys.scope_iterator``).
+        """
+        return scope_iterator(
+            self._stream(
+                input,
+                session,
+                context,
+                on_content_delta=on_content_delta,
+                on_reasoning_delta=on_reasoning_delta,
+            )
+        )
+
+    def _stream(
+        self,
+        input: str | list[dict[str, Any]],
+        session: AgentSession | None = None,
+        context: ExecutionContext | None = None,
+        *,
+        on_content_delta: Callable[[str], None] | None = None,
+        on_reasoning_delta: Callable[[str], None] | None = None,
+    ) -> Generator[str, None, AgentOutput]:
+        """The generator behind :meth:`stream`.
 
         Delegates chunk parsing to ``accumulate_stream`` on a worker thread so
         per-token deltas can be observed via the optional callbacks while the
@@ -2435,7 +2496,7 @@ class Agent:
                 status=ExecutionStatus.FAILED,
                 started_at=started_at,
                 completed_at=datetime.now(),
-                error=str(e),
+                error=redact(str(e)),
                 messages=messages,
                 reasoning_requested=reasoning_was_requested,
             )
@@ -2451,7 +2512,21 @@ class Agent:
             if worker is not None and worker.is_alive():
                 worker.join(timeout=5)
 
-    async def astream(
+    def astream(
+        self,
+        input: str | list[dict[str, Any]],
+        session: AgentSession | None = None,
+        context: ExecutionContext | None = None,
+    ) -> AsyncGenerator[str]:
+        """Async stream the agent's response, yielding content chunks.
+
+        A ``provider_keys_scope`` open when this is called stays in force for
+        the whole iteration (``agentic.llm.provider_keys.scope_iterator``).
+        See :meth:`_astream` for the stream's contract.
+        """
+        return scope_iterator(self._astream(input, session, context))
+
+    async def _astream(
         self,
         input: str | list[dict[str, Any]],
         session: AgentSession | None = None,
@@ -2685,7 +2760,19 @@ class Agent:
             try:
                 result = tool_def.execute(arguments, context)
             except Exception as tool_err:
+                # A tool whose model call was refused on the run's
+                # provider_keys_scope key, for a provider the scope covers,
+                # fails the run, as the loop's own model call does. Any other
+                # error (another key's rejection, a custom tool's 403) stays
+                # a tool result.
+                if is_caller_key_rejection(tool_err):
+                    raise
                 result = f"Error: {tool_err}"
+            # A tool's result, its error above included, may quote a key of
+            # the run's provider_keys_scope (an embedding call's provider
+            # error, say). It goes to the model, to events and to the host's
+            # records. Text parts of a multimodal result are redacted too.
+            result = redact(result)
         else:
             result = f"Error: Unknown tool '{tool_name}'"
         tool_duration_ms = int((time.monotonic() - tool_start) * 1000)
@@ -2699,7 +2786,7 @@ class Agent:
             )
             _emit_hook_executions(context, post_result)
             if post_result.modified_output is not None:
-                result = post_result.modified_output
+                result = redact(post_result.modified_output)
 
         # Safety cap on result size (skip for multimodal list results)
         if (
