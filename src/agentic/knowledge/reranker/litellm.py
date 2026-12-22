@@ -53,18 +53,18 @@ class LiteLLMReranker(Reranker):
 
         logger.info(f"Initialized LiteLLM reranker with model: {model}")
 
-    def _api_key_for_call(self) -> str | None:
-        """The key this call is sent with: inside a
-        :func:`agentic.llm.provider_keys.provider_keys_scope` that covers the
-        model's provider, the scope's key (it wins over ``api_key``); else
-        ``api_key``. With its own ``api_base`` the call keeps ``api_key``: the
-        scope's key is for the provider's own endpoint and is never sent
-        elsewhere."""
-        if not self.api_base:
-            scoped = scoped_key_for_model(self.model)
-            if scoped is not None:
-                return scoped
-        return self.api_key
+    def _apply_scope_key(self, kwargs: dict[str, Any]) -> None:
+        """Set the call's key from the open
+        :func:`agentic.llm.provider_keys.provider_keys_scope`, if it covers
+        the model's provider. Applied last, so it wins over ``api_key`` and
+        any ``api_key`` in ``provider_params``. A call with an ``api_base``
+        (own or in ``provider_params``) keeps its own key: the scope's key is
+        for the provider's own endpoint and is never sent elsewhere."""
+        if kwargs.get("api_base"):
+            return
+        scoped = scoped_key_for_model(self.model)
+        if scoped is not None:
+            kwargs["api_key"] = scoped
 
     def rerank(
         self,
@@ -93,14 +93,14 @@ class LiteLLMReranker(Reranker):
 
         if top_n is not None:
             kwargs["top_n"] = top_n
-        api_key = self._api_key_for_call()
-        if api_key:
-            kwargs["api_key"] = api_key
+        if self.api_key:
+            kwargs["api_key"] = self.api_key
         if self.api_base:
             kwargs["api_base"] = self.api_base
 
         kwargs["num_retries"] = 3
         kwargs.update(self.provider_params)
+        self._apply_scope_key(kwargs)
 
         try:
             response = litellm_rerank(**kwargs)

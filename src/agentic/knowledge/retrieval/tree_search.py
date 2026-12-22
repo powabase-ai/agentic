@@ -13,7 +13,9 @@ import logging
 import re
 from dataclasses import dataclass
 
+from agentic.agent.errors import is_key_rejection
 from agentic.knowledge.model_config import PAGEINDEX_RETRIEVAL_MODEL
+from agentic.llm.provider_keys import current_provider_keys
 from agentic.llm.routing import (
     api_key_kwargs,
     maybe_route_through_responses,
@@ -306,6 +308,10 @@ If all documents seem relevant, include all of them. If none seem relevant, retu
                 return results
 
         except Exception as e:
+            # A key the run's caller supplied that the provider rejects fails
+            # the search: answering from all documents would hide it.
+            if current_provider_keys() is not None and is_key_rejection(e):
+                raise
             logger.warning(f"Document selection failed, using all documents: {e}")
 
         # Fallback: return all documents
@@ -385,15 +391,17 @@ Return the most relevant node IDs as a JSON array:"""
             )
             response_text = response.choices[0].message.content or ""
         except Exception as e:
+            if current_provider_keys() is not None and is_key_rejection(e):
+                raise
             logger.warning(f"Node selection LLM call failed: {e}")
             return []
 
         valid_ids = _collect_valid_node_ids(toc_map)
-        selected_ids = _extract_node_ids_from_response(response_text, valid_ids=valid_ids)
-
-        logger.info(
-            f"TreeSearch selected {len(selected_ids)} nodes: {selected_ids}"
+        selected_ids = _extract_node_ids_from_response(
+            response_text, valid_ids=valid_ids
         )
+
+        logger.info(f"TreeSearch selected {len(selected_ids)} nodes: {selected_ids}")
 
         # Build SelectedNode objects from the LLM's response
         results: list[SelectedNode] = []
@@ -412,21 +420,21 @@ Return the most relevant node IDs as a JSON array:"""
                 if not toc_record:
                     continue
 
-            title = _get_node_title(
-                toc_record.get("structure", []), node_id
-            )
+            title = _get_node_title(toc_record.get("structure", []), node_id)
 
-            results.append(SelectedNode(
-                toc_id=toc_record["id"],
-                node_id=node_id,
-                doc_prefix=doc_prefix,
-                title=title,
-                doc_name=toc_record.get("doc_name"),
-                doc_description=toc_record.get("doc_description"),
-                source_id=toc_record.get("source_id"),
-                knowledge_base_id=toc_record.get("knowledge_base_id"),
-                rank=rank,
-                doc_rank=doc_rank,
-            ))
+            results.append(
+                SelectedNode(
+                    toc_id=toc_record["id"],
+                    node_id=node_id,
+                    doc_prefix=doc_prefix,
+                    title=title,
+                    doc_name=toc_record.get("doc_name"),
+                    doc_description=toc_record.get("doc_description"),
+                    source_id=toc_record.get("source_id"),
+                    knowledge_base_id=toc_record.get("knowledge_base_id"),
+                    rank=rank,
+                    doc_rank=doc_rank,
+                )
+            )
 
         return results
