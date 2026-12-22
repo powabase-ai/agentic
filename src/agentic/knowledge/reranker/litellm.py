@@ -16,6 +16,7 @@ from typing import Any
 
 from agentic.knowledge.model_config import RERANKER_DEFAULT_MODEL
 from agentic.knowledge.reranker.base import Reranker, RerankResult
+from agentic.llm.provider_keys import scoped_key_for_model
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,19 @@ class LiteLLMReranker(Reranker):
 
         logger.info(f"Initialized LiteLLM reranker with model: {model}")
 
+    def _api_key_for_call(self) -> str | None:
+        """The key this call is sent with: inside a
+        :func:`agentic.llm.provider_keys.provider_keys_scope` that covers the
+        model's provider, the scope's key (it wins over ``api_key``); else
+        ``api_key``. With its own ``api_base`` the call keeps ``api_key``: the
+        scope's key is for the provider's own endpoint and is never sent
+        elsewhere."""
+        if not self.api_base:
+            scoped = scoped_key_for_model(self.model)
+            if scoped is not None:
+                return scoped
+        return self.api_key
+
     def rerank(
         self,
         query: str,
@@ -79,8 +93,9 @@ class LiteLLMReranker(Reranker):
 
         if top_n is not None:
             kwargs["top_n"] = top_n
-        if self.api_key:
-            kwargs["api_key"] = self.api_key
+        api_key = self._api_key_for_call()
+        if api_key:
+            kwargs["api_key"] = api_key
         if self.api_base:
             kwargs["api_base"] = self.api_base
 

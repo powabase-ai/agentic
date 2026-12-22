@@ -55,6 +55,7 @@ from agentic.execution.context import ExecutionContext
 from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
 from agentic.llm.answer_markup import StreamingAnswerFilter, clean_final_answer
+from agentic.llm.provider_keys import redact, scoped_key_for_model
 from agentic.llm.reasoning_extractor import extract_reasoning_artifact
 from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.routing import (
@@ -595,7 +596,11 @@ class Agent:
                      to litellm, overriding env vars. Enables thread-safe
                      concurrent requests without os.environ mutation. It is
                      never sent to another provider: a run with this key does
-                     not fall back to a ``fallback_model`` of another provider.
+                     not fall back to a ``fallback_model`` of another provider,
+                     unless the run's ``provider_keys_scope`` has a key for
+                     that provider. A key that scope has for this model's
+                     provider replaces ``api_key`` on every call
+                     (``agentic.llm.provider_keys``).
             reasoning_effort: Optional reasoning effort hint (e.g. "low",
                      "medium", "high") forwarded to reasoning-capable models
                      via litellm. At construction time, this is checked
@@ -740,8 +745,12 @@ class Agent:
         agent has an explicit ``api_key`` and ``fallback_model`` is another
         provider's, since that key is for the agent's own model and would be
         sent to the other provider. Logged when False. A model litellm cannot
-        resolve does not count as another provider."""
+        resolve does not count as another provider. A fallback whose provider
+        the run's ``provider_keys_scope`` covers is allowed: it is sent with
+        the scope's key, not with ``api_key``."""
         if self.api_key is None:
+            return True
+        if scoped_key_for_model(fallback_model) is not None:
             return True
         own = _provider_of(self.model.replace("/responses/", "/", 1))
         other = _provider_of(fallback_model.replace("/responses/", "/", 1))
@@ -1622,7 +1631,7 @@ class Agent:
                                 }
                             )
                         context.emit_event(
-                            {"type": "error", "error": str(e), "step": step}
+                            {"type": "error", "error": redact(str(e)), "step": step}
                         )
                         raise
                 else:
@@ -2167,7 +2176,7 @@ class Agent:
                 status=ExecutionStatus.FAILED,
                 started_at=started_at,
                 completed_at=datetime.now(),
-                error=str(e),
+                error=redact(str(e)),
                 messages=self._build_messages(input, session),
                 reasoning_artifact=last_artifact,
                 reasoning_requested=reasoning_was_requested,
@@ -2256,7 +2265,7 @@ class Agent:
                 status=ExecutionStatus.FAILED,
                 started_at=started_at,
                 completed_at=datetime.now(),
-                error=str(e),
+                error=redact(str(e)),
                 messages=self._build_messages(input, session),
             )
 
@@ -2435,7 +2444,7 @@ class Agent:
                 status=ExecutionStatus.FAILED,
                 started_at=started_at,
                 completed_at=datetime.now(),
-                error=str(e),
+                error=redact(str(e)),
                 messages=messages,
                 reasoning_requested=reasoning_was_requested,
             )
@@ -2686,6 +2695,10 @@ class Agent:
                 result = tool_def.execute(arguments, context)
             except Exception as tool_err:
                 result = f"Error: {tool_err}"
+            # A tool's text, its error above included, may quote a key of the
+            # run's provider_keys_scope (an embedding call's provider error,
+            # say). It goes to the model, to events and to the host's records.
+            result = redact(result)
         else:
             result = f"Error: Unknown tool '{tool_name}'"
         tool_duration_ms = int((time.monotonic() - tool_start) * 1000)

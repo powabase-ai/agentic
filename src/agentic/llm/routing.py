@@ -46,6 +46,7 @@ from litellm.router_utils.reasoning_effort_capability import (
 )
 from litellm.utils import get_optional_params
 
+from agentic.llm.provider_keys import scoped_key_for_model
 from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.setup import OPENAI_LIKE_PROVIDER_KEY_ENVS, OPENAI_LIKE_PROVIDERS
 
@@ -90,7 +91,14 @@ def api_key_kwargs(model: str, api_key: str | None) -> dict:
 
     Every other model is unchanged: an ``api_key`` that is not None is passed
     as given, and litellm resolves the key otherwise.
+
+    Inside :func:`agentic.llm.provider_keys.provider_keys_scope`, a key the
+    scope has for ``model``'s provider comes first, for every provider: it
+    replaces ``api_key``, so the call is never made with another key.
     """
+    scoped = scoped_key_for_model(model)
+    if scoped is not None:
+        return {"api_key": scoped}
     provider = _openai_like_provider(model)
     if provider is None:
         return {"api_key": api_key} if api_key is not None else {}

@@ -14,6 +14,7 @@ from agentic.agent.agent import Agent
 from agentic.agent.tools import DelegateTool, ToolDefinition
 from agentic.execution.context import ExecutionContext
 from agentic.execution.status import ExecutionStatus
+from agentic.llm.provider_keys import redact
 from agentic.orchestration.engine import StrategyEngine
 from agentic.orchestration.output import OrchestrationOutput
 
@@ -190,7 +191,7 @@ class SupervisorEngine(StrategyEngine):
 
         except Exception as e:
             output.status = ExecutionStatus.FAILED
-            output.error = str(e)
+            output.error = redact(str(e))
 
         output.completed_at = datetime.now(UTC)
 
@@ -352,7 +353,7 @@ class SequentialEngine(StrategyEngine):
             output.steps = len(agent_entities)
         except Exception as e:
             output.status = ExecutionStatus.FAILED
-            output.error = str(e)
+            output.error = redact(str(e))
 
         output.completed_at = datetime.now(UTC)
         context.emit_event(
@@ -574,7 +575,7 @@ class ParallelEngine(StrategyEngine):
             output.steps = len(agent_entities) + 1
         except Exception as e:
             output.status = ExecutionStatus.FAILED
-            output.error = str(e)
+            output.error = redact(str(e))
 
         output.completed_at = datetime.now(UTC)
         context.emit_event(
