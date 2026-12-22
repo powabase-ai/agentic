@@ -29,7 +29,10 @@ The scope is a ``ContextVar``, so it follows the run into asyncio tasks and
 into threads started with ``contextvars.copy_context().run`` (as agentic's own
 worker threads are). ``Agent.stream()`` / ``astream()`` capture the scope open
 when they are called and re-enter it while they are iterated, so a stream
-consumed after the block has closed still runs on the caller's keys. A copied
+consumed after the block has closed still runs on the caller's keys. Such a
+stream runs in a copy of the context taken when ``stream()`` / ``astream()``
+was called: context variables the caller sets later are not seen by it, and
+what it sets is not visible to the caller. A copied
 context that outlives its scope does not keep the keys: once the scope is
 closed, a call to a provider it covered raises :class:`ProviderKeyScopeError`
 there instead of falling back to another key. A host whose thread outlives the
@@ -67,7 +70,9 @@ __all__ = [
     "REDACTED",
     "ProviderKeyScopeError",
     "ProviderKeys",
+    "aiterate_within",
     "current_provider_keys",
+    "is_caller_key_rejection",
     "install_log_redaction",
     "iterate_within",
     "provider_keys_scope",
@@ -86,7 +91,7 @@ REDACTED = "[REDACTED]"
 # No provider issues keys this short. A short "key" would also make the
 # redaction replace common text in logs, so it is refused.
 MIN_KEY_LENGTH = 20
-MAX_KEY_LENGTH = 4096
+MAX_KEY_LENGTH = 1024
 _KEY_SHAPE = re.compile(r"[!-~]+")  # printable ASCII, no whitespace
 
 # litellm provider -> other names a key for it may be filed under.
@@ -101,6 +106,14 @@ _REFUSED_UNDER: dict[str, frozenset[str]] = {
     "google": frozenset({"vertex_ai", "vertex_ai_beta"}),
     "gemini": frozenset({"vertex_ai", "vertex_ai_beta"}),
 }
+
+
+def _names_for(provider: str | None) -> frozenset[str]:
+    """The names a key for litellm provider ``provider`` may be filed under:
+    the provider itself and its aliases (``gemini`` -> ``google``, ...)."""
+    if not provider:
+        return frozenset()
+    return frozenset((provider, *_PROVIDER_ALIASES.get(provider, ())))
 
 
 @functools.cache
@@ -368,7 +381,7 @@ def scoped_key_for_model(model: str | None) -> str | None:
     provider = provider_of_model(model)
     while cell is not None:
         if not cell.open:
-            if provider in cell.providers or any(
+            if _names_for(provider) & cell.providers or any(
                 provider in _REFUSED_UNDER.get(name, ()) for name in cell.providers
             ):
                 raise ProviderKeyScopeError(
@@ -386,6 +399,39 @@ def scoped_key_for_model(model: str | None) -> str | None:
             )
         return keys.key_for_provider(provider)
     return None
+
+
+def is_caller_key_rejection(error: BaseException | None) -> bool:
+    """Whether ``error`` is a key rejection of a call the open scope covers:
+    the provider refused the scope's key (litellm's 401/403 errors, which name
+    their provider and model), there was no usable key
+    (``MissingProviderKeyError``) for a covered provider, or the scope refused
+    the call (:class:`ProviderKeyScopeError`, also in a context whose scope has
+    closed). A rejection of another provider's key, or an error that names no
+    provider (a custom tool's 403, say), is not one: it keeps its usual
+    handling."""
+    if error is None:
+        return False
+    if isinstance(error, ProviderKeyScopeError):
+        return True
+    from agentic.agent.errors import is_key_rejection
+
+    if not is_key_rejection(error):
+        return False
+    keys = current_provider_keys()
+    if keys is None:
+        return False
+    candidates = [
+        getattr(error, "llm_provider", None),
+        getattr(error, "provider", None),
+    ]
+    model = getattr(error, "model", None)
+    if isinstance(model, str) and model:
+        candidates.append(provider_of_model(model))
+    return any(
+        isinstance(p, str) and p and keys.key_for_provider(p) is not None
+        for p in candidates
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -499,9 +545,9 @@ def _deep(value, keys):
             return value
         if isinstance(value, list):
             return items
-        if type(value) is tuple:
-            return tuple(items)
-        return type(value)(*items)  # a named tuple
+        if hasattr(type(value), "_fields"):
+            return type(value)(*items)  # a named tuple
+        return tuple(items)
     if isinstance(value, dict):
         out = {}
         changed = False
@@ -532,6 +578,7 @@ def redact(value, keys: ProviderKeys | None = None):
 
 _log_redaction_lock = threading.Lock()
 _installed: tuple | None = None  # (previous record factory, previous makeRecord)
+_in_make_record = threading.local()
 _RECORD_FIELDS_HANDLED = frozenset(
     {"msg", "args", "exc_info", "exc_text", "stack_info"}
 )
@@ -578,8 +625,10 @@ def install_log_redaction() -> None:
     exceptions (a redacted ``exc_text`` replaces ``exc_info``), ``stack_info``
     and the record's other attributes, ``extra`` fields included (strings, and
     strings inside lists, tuples and dicts; an exception whose text holds a key
-    becomes its redacted text). Output written around logging (``print``,
-    litellm's verbose mode) is not covered. Idempotent;
+    becomes its redacted text). Other objects in ``extra`` are not redacted:
+    one whose ``str()`` quotes a key is logged as it is. Each record is
+    scrubbed once. Output written around logging (``print``, litellm's verbose
+    mode) is not covered. Idempotent;
     :func:`uninstall_log_redaction` undoes it.
     """
     global _installed
@@ -593,12 +642,18 @@ def install_log_redaction() -> None:
         def factory(*args, **kwargs):
             record = previous_factory(*args, **kwargs)
             keys = _active_sorted
-            if keys:
+            # Inside makeRecord the record is scrubbed once, there, after
+            # its extra fields are set.
+            if keys and not getattr(_in_make_record, "active", False):
                 _scrub_record(record, keys, formatter)
             return record
 
         def make_record(self, *args, **kwargs):
-            record = previous_make(self, *args, **kwargs)
+            _in_make_record.active = True
+            try:
+                record = previous_make(self, *args, **kwargs)
+            finally:
+                _in_make_record.active = False
             keys = _active_sorted
             if keys:
                 _scrub_record(record, keys, formatter)

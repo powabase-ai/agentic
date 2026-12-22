@@ -37,7 +37,6 @@ from agentic.agent.compaction import (
 from agentic.agent.errors import (
     classify_error,
     classify_finish_reason,
-    is_key_rejection,
     is_request_too_large,
     is_too_many_images,
 )
@@ -57,7 +56,7 @@ from agentic.execution.status import ExecutionStatus
 from agentic.knowledge.model_config import AGENT_DEFAULT_MODEL
 from agentic.llm.answer_markup import StreamingAnswerFilter, clean_final_answer
 from agentic.llm.provider_keys import (
-    current_provider_keys,
+    is_caller_key_rejection,
     redact,
     refuses_uncovered_fallback,
     scope_iterator,
@@ -2762,10 +2761,11 @@ class Agent:
                 result = tool_def.execute(arguments, context)
             except Exception as tool_err:
                 # A tool whose model call was refused on the run's
-                # provider_keys_scope key fails the run, as the loop's own
-                # model call does: the model must not carry on as if the tool
-                # had merely failed on its input.
-                if current_provider_keys() is not None and is_key_rejection(tool_err):
+                # provider_keys_scope key, for a provider the scope covers,
+                # fails the run, as the loop's own model call does. Any other
+                # error (another key's rejection, a custom tool's 403) stays
+                # a tool result.
+                if is_caller_key_rejection(tool_err):
                     raise
                 result = f"Error: {tool_err}"
             # A tool's result, its error above included, may quote a key of

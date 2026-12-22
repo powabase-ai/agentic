@@ -309,6 +309,7 @@ def test_cannot_be_pickled_copied_or_changed():
         {"openai": "sk-test-with space-0000000000"},
         {"openai": "sk-test-zero​width-000000000"},
         {"openai": 12345678901234567890},
+        {"openai": "x1" * 513},  # over MAX_KEY_LENGTH (1024)
         {"": RUN_KEY},
         {"antrhopic": RUN_KEY},  # a typo is not a provider
         {"OpenAI": RUN_KEY, "openai": PROJECT_KEY},
@@ -349,6 +350,9 @@ def test_aliases_and_refusals():
 def test_the_llm_package_exports_the_scope():
     assert agentic.llm.provider_keys_scope is provider_keys_scope
     assert agentic.llm.ProviderKeys is ProviderKeys
+    assert agentic.llm.ProviderKeyScopeError is ProviderKeyScopeError
+    assert "aiterate_within" in pk.__all__ and "is_caller_key_rejection" in pk.__all__
+    assert pk.MAX_KEY_LENGTH == 1024
 
 
 # ===== The scope =====
@@ -436,6 +440,22 @@ def test_a_copied_context_that_outlives_its_scope_refuses_instead_of_falling_bac
         ctx.run(api_key_kwargs, "gpt-4o", PROJECT_KEY)
     # A provider the scope did not cover is unaffected.
     assert ctx.run(scoped_key_for_model, "anthropic/claude-sonnet-4-5") is None
+
+
+@pytest.mark.parametrize(
+    ("keys", "model"),
+    [
+        ({"google": RUN_KEY_GOOGLE}, "gemini/gemini-2.5-flash"),
+        ({"openai": RUN_KEY}, "text-completion-openai/gpt-3.5-turbo-instruct"),
+        ({"mistral": RUN_KEY}, "codestral/codestral-latest"),
+        ({"google": RUN_KEY_GOOGLE}, "vertex_ai/gemini-2.5-flash"),
+    ],
+)
+def test_a_closed_scope_refuses_its_providers_aliases_too(keys, model):
+    with provider_keys_scope(keys):
+        ctx = contextvars.copy_context()
+    with pytest.raises(ProviderKeyScopeError):
+        ctx.run(scoped_key_for_model, model)
 
 
 def test_a_scope_closed_from_another_context_leaves_that_context_clean(caplog):
@@ -730,6 +750,51 @@ def test_a_tool_whose_call_on_the_scope_key_is_rejected_fails_the_run(wire, conc
     assert output.status == ExecutionStatus.COMPLETED
 
 
+class _Forbidden(Exception):
+    """A custom tool's error carrying an HTTP 403, naming no provider."""
+
+    status_code = 403
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: __import__("litellm").AuthenticationError(
+            message="bad key", llm_provider="anthropic", model="claude-sonnet-4-5"
+        ),
+        lambda: _Forbidden("the tool's own endpoint said 403"),
+    ],
+    ids=["uncovered-provider", "custom-403"],
+)
+def test_other_rejections_stay_tool_results(wire, error):
+    """Only a rejection of a call the scope covers fails the run."""
+    _tool_then_answer(wire)
+
+    def rejected(args, ctx):
+        raise error()
+
+    agent = Agent(model="gpt-4o", system_prompt="test")
+    with provider_keys_scope({"openai": RUN_KEY}):
+        output = agent.run("hi", tools={"lookup": _tool(rejected)})
+    assert output.status == ExecutionStatus.COMPLETED, output.error
+    assert len(wire.requests) == 2  # the model saw the tool error and answered
+
+
+def test_redaction_keeps_tuple_types():
+    from collections import namedtuple
+
+    Pair = namedtuple("Pair", "a b")
+
+    class Plain(tuple):
+        pass
+
+    with provider_keys_scope({"openai": RUN_KEY}):
+        pair = redact(Pair(RUN_KEY, 1))
+        plain = redact(Plain((RUN_KEY, 1)))
+    assert pair == Pair(REDACTED, 1) and type(pair) is Pair
+    assert plain == (REDACTED, 1) and type(plain) is tuple
+
+
 def test_redaction_uses_the_current_runs_keys_only():
     """Another run's key never changes this run's text."""
     other = contextvars.copy_context()
@@ -903,6 +968,20 @@ def test_tree_search_fails_on_a_rejected_scope_key(wire):
     assert len(_select({"retrieval_model": "gpt-4o"})) == 2
 
 
+def test_tree_search_in_a_closed_scope_context_refuses_instead_of_answering(wire):
+    with provider_keys_scope({"openai": RUN_KEY}):
+        ctx = contextvars.copy_context()
+    with pytest.raises(ProviderKeyScopeError):
+        ctx.run(_select, {"retrieval_model": "gpt-4o"})
+    assert wire.requests == []
+
+
+def test_tree_search_degrades_on_an_uncovered_providers_rejection(wire):
+    wire.respond = _reject_openai
+    with provider_keys_scope({"anthropic": RUN_KEY_ANTHROPIC}):
+        assert len(_select({"retrieval_model": "gpt-4o"})) == 2
+
+
 def test_gemini_models_send_the_google_key(wire):
     agent = Agent(
         model="gemini/gemini-2.5-flash", system_prompt="test", api_key=PROJECT_KEY
@@ -1005,6 +1084,25 @@ def test_log_records_are_redacted_everywhere(log_redaction):
     assert len(records) == 4
     assert RUN_KEY not in text
     assert text.count(REDACTED) >= 4
+
+
+def test_a_record_is_scrubbed_once(log_redaction, monkeypatch):
+    calls = []
+    real = pk._scrub_record
+
+    def counting(record, keys, formatter):
+        calls.append(record)
+        return real(record, keys, formatter)
+
+    monkeypatch.setattr(pk, "_scrub_record", counting)
+    log, handler, records = _captured()
+    try:
+        with provider_keys_scope({"openai": RUN_KEY}):
+            log.info("once %s", RUN_KEY, extra={"field": RUN_KEY})
+    finally:
+        log.removeHandler(handler)
+    assert len(calls) == 1
+    assert RUN_KEY not in records[0]
 
 
 def test_log_redaction_covers_other_runs_and_stops_when_uninstalled():

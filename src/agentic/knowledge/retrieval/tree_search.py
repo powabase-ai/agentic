@@ -13,9 +13,8 @@ import logging
 import re
 from dataclasses import dataclass
 
-from agentic.agent.errors import is_key_rejection
 from agentic.knowledge.model_config import PAGEINDEX_RETRIEVAL_MODEL
-from agentic.llm.provider_keys import current_provider_keys
+from agentic.llm.provider_keys import is_caller_key_rejection
 from agentic.llm.routing import (
     api_key_kwargs,
     maybe_route_through_responses,
@@ -308,9 +307,10 @@ If all documents seem relevant, include all of them. If none seem relevant, retu
                 return results
 
         except Exception as e:
-            # A key the run's caller supplied that the provider rejects fails
+            # A key the run's caller supplied that the provider rejects (or a
+            # call its scope refuses, also once that scope has closed) fails
             # the search: answering from all documents would hide it.
-            if current_provider_keys() is not None and is_key_rejection(e):
+            if is_caller_key_rejection(e):
                 raise
             logger.warning(f"Document selection failed, using all documents: {e}")
 
@@ -391,7 +391,7 @@ Return the most relevant node IDs as a JSON array:"""
             )
             response_text = response.choices[0].message.content or ""
         except Exception as e:
-            if current_provider_keys() is not None and is_key_rejection(e):
+            if is_caller_key_rejection(e):
                 raise
             logger.warning(f"Node selection LLM call failed: {e}")
             return []
