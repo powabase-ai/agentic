@@ -700,6 +700,36 @@ def test_a_multimodal_tool_result_and_a_hooks_output_are_redacted(wire):
     assert RUN_KEY not in json.dumps(bodies[1])
 
 
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_a_tool_whose_call_on_the_scope_key_is_rejected_fails_the_run(wire, concurrent):
+    import litellm
+
+    _tool_then_answer(wire)
+
+    def rejected(args, ctx):
+        raise litellm.AuthenticationError(
+            message=f"Incorrect API key provided: {RUN_KEY}",
+            llm_provider="cohere",
+            model="m",
+        )
+
+    tool = _tool(rejected)
+    tool.is_concurrency_safe = concurrent
+    agent = Agent(model="gpt-4o", system_prompt="test")
+    with provider_keys_scope({"openai": RUN_KEY, "cohere": RUN_KEY_COHERE}):
+        output = agent.run("hi", tools={"lookup": tool})
+    assert output.status == ExecutionStatus.FAILED
+    assert RUN_KEY not in output.error and REDACTED in output.error
+    assert len(wire.requests) == 1  # the model was not asked again
+
+    # Outside a scope the same error is a tool result, as before.
+    _tool_then_answer(wire)
+    output = Agent(model="gpt-4o", system_prompt="test").run(
+        "hi", tools={"lookup": tool}
+    )
+    assert output.status == ExecutionStatus.COMPLETED
+
+
 def test_redaction_uses_the_current_runs_keys_only():
     """Another run's key never changes this run's text."""
     other = contextvars.copy_context()
