@@ -182,3 +182,11 @@ def disable_streaming_by_default(monkeypatch):
     inside the test body.
     """
     monkeypatch.setenv("AGENT_LLM_STREAMING_ENABLED", "false")
+
+
+@pytest.fixture(autouse=True)
+def clear_outbound_and_code_block_settings(monkeypatch):
+    """Start every test with the outbound allowlist empty and code blocks off,
+    whatever the developer's shell exports. A test that needs either sets it."""
+    monkeypatch.delenv("AGENTIC_OUTBOUND_ALLOW", raising=False)
+    monkeypatch.delenv("AGENTIC_CODE_BLOCKS_ENABLED", raising=False)

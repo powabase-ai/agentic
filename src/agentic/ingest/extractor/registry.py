@@ -167,6 +167,11 @@ class ExtractorRegistry:
         import os
 
         _keys = provider_keys or {}
+        # The *_base_url values below are endpoints the extractors call with
+        # plain requests (redirects followed, no outbound check). They are
+        # trusted configuration: a host must not fill them from anything a
+        # user can set (strip such keys from provider_keys, or take the
+        # endpoints from the environment only).
         mistral_api_key = _keys.get("mistral") or os.getenv("MISTRAL_API_KEY")
         paddleocr_api_key = _keys.get("paddleocr") or os.getenv("PADDLEOCR_API_KEY")
         paddleocr_base_url = _keys.get("paddleocr_base_url") or os.getenv("PADDLEOCR_BASE_URL")

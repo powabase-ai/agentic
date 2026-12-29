@@ -12,6 +12,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -21,6 +22,16 @@ from agentic.workflow.variable_resolver import resolve_value
 logger = logging.getLogger(__name__)
 
 _TABLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _path_segment(value: Any, what: str) -> str:
+    """``value`` as one URL path segment: every reserved character quoted
+    (so ``/``, ``?`` and ``#`` cannot reach another route), and ``.`` or
+    ``..`` refused (a client would resolve them to another path)."""
+    text = str(value)
+    if text.strip() in (".", ".."):
+        raise ValueError(f"Invalid {what}: {text!r}")
+    return quote(text, safe="")
 
 # Maps (resource, operation) -> (HTTP method, path template)
 # Path templates use {id} as placeholder for resource_id.
@@ -173,7 +184,9 @@ class PlatformAPIBlock(BaseBlock):
                 f"Unknown route: resource={resource!r}, operation={operation!r}"
             )
         method, path_template = entry
-        path = path_template.replace("{id}", str(resource_id) if resource_id else "")
+        path = path_template.replace(
+            "{id}", _path_segment(resource_id, "resource_id") if resource_id else ""
+        )
 
         # Database table/row_id placeholders
         if "{table}" in path:
@@ -191,7 +204,7 @@ class PlatformAPIBlock(BaseBlock):
             )
             if not row_id:
                 raise ValueError("db_row_id is required for this operation")
-            path = path.replace("{row_id}", str(row_id))
+            path = path.replace("{row_id}", _path_segment(row_id, "db_row_id"))
 
         # Append schema query param for database operations
         if resource == "database":

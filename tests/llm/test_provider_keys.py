@@ -18,6 +18,7 @@ import copy
 import json
 import logging
 import pickle
+import socket
 import threading
 from unittest.mock import patch
 
@@ -925,7 +926,16 @@ def test_reranker_sends_the_scope_key(wire):
     assert wire.keys() and set(wire.keys()) == {RUN_KEY_COHERE}
 
 
-def test_reranker_with_its_own_api_base_keeps_its_own_key(wire):
+def test_reranker_with_its_own_api_base_keeps_its_own_key(wire, monkeypatch):
+    # The custom api_base is checked (resolved) before litellm sends to it.
+    real_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host == "rr.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
     reranker = LiteLLMReranker(
         model="cohere/rerank-v3.5", api_key=PROJECT_KEY, api_base="https://rr.example"
     )

@@ -24,6 +24,7 @@ from agentic.knowledge.model_config import (
     EMBEDDING_MAX_TOKENS_PER_BATCH,
 )
 from agentic.llm.provider_keys import scoped_key_for_model
+from agentic.outbound import check_model_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +37,14 @@ class LiteLLMEmbedder(Embedder):
     interface, with automatic batching, retries, and error handling.
 
     Args:
-        model: Model identifier (e.g., 'text-embedding-3-small', 'cohere/embed-english-v3.0')
+        model: Model identifier (e.g., 'text-embedding-3-small', 'cohere/embed-english-v3.0').
+            A name containing '://' is refused (UnsafeModelIdentifierError):
+            litellm would call it as an endpoint.
         api_key: Optional API key (defaults to environment variable)
-        api_base: Optional custom API endpoint
+        api_base: Optional custom API endpoint. Not checked here: litellm
+            sends to it with its own client, which follows redirects. A host
+            that lets users set it must check it (agentic.outbound.check_url)
+            and should allow only endpoints it trusts.
         dimensions: Optional embedding dimensions (supported by some models)
         timeout: Request timeout in seconds (default: 600)
         **provider_params: Provider-specific parameters (e.g., input_type for Cohere)
@@ -64,6 +70,7 @@ class LiteLLMEmbedder(Embedder):
         timeout: int = 600,
         **provider_params: Any,
     ):
+        check_model_identifier(model)
         self.model = model
         self.api_key = api_key
         self.api_base = api_base
@@ -179,6 +186,7 @@ class LiteLLMEmbedder(Embedder):
             kwargs["num_retries"] = 3
             kwargs.update(self.provider_params)
             self._apply_scope_key(kwargs)
+            check_model_identifier(kwargs["model"])
 
             try:
                 response = litellm_embedding(**kwargs)

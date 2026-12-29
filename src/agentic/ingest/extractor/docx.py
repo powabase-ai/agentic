@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from agentic.ingest.extractor.base import ExtractionError, Extractor
+from agentic.ingest.extractor.ooxml import (
+    NotAnOfficePackageError,
+    converter_env,
+    strip_external_relationships,
+)
 from agentic.ingest.models import ExtractionResult, RawContent
 
 if TYPE_CHECKING:
@@ -88,7 +93,19 @@ class DocxExtractor(Extractor):
     def _convert_to_pdf(
         self, docx_bytes: bytes, source_uri: str | None = None
     ) -> bytes:
-        """Convert DOCX bytes to PDF using LibreOffice headless."""
+        """Convert DOCX bytes to PDF using LibreOffice headless.
+
+        External relationships are removed first: LibreOffice would fetch
+        their targets (any URL the document names) while converting.
+        """
+        try:
+            docx_bytes = strip_external_relationships(docx_bytes)
+        except NotAnOfficePackageError as e:
+            raise ExtractionError(
+                f"Not a valid DOCX file: {e}",
+                extractor_name=self.name,
+                source_uri=source_uri,
+            ) from e
         with tempfile.TemporaryDirectory() as tmpdir:
             input_path = os.path.join(tmpdir, "input.docx")
             with open(input_path, "wb") as f:
@@ -108,6 +125,7 @@ class DocxExtractor(Extractor):
                     ],
                     capture_output=True,
                     timeout=120,
+                    env=converter_env(),
                 )
             except FileNotFoundError as e:
                 raise ExtractionError(

@@ -78,7 +78,7 @@ class TestCustomTool:
         mock_response.text = '{"answer": 42}'
         mock_response.raise_for_status = mocker.MagicMock()
         mock_request = mocker.patch(
-            "agentic.agent.tools.requests.request", return_value=mock_response
+            "agentic.agent.tools.safe_request", return_value=mock_response
         )
 
         tool = CustomTool(
@@ -99,13 +99,14 @@ class TestCustomTool:
             json={"q": "test"},
             headers={"Authorization": "Bearer token"},
             timeout=10,
+            log_label="custom tool 'api_tool'",
         )
 
     def test_execute_truncates_large_response(self, mocker):
         mock_response = mocker.MagicMock()
         mock_response.text = "x" * 15000
         mock_response.raise_for_status = mocker.MagicMock()
-        mocker.patch("agentic.agent.tools.requests.request", return_value=mock_response)
+        mocker.patch("agentic.agent.tools.safe_request", return_value=mock_response)
 
         tool = CustomTool(
             name="big",

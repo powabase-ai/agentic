@@ -9,8 +9,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-import requests
-
 from agentic.agent.tool_config import (
     CUSTOM_TOOL_TIMEOUT,
     DEFAULT_MAX_RESULT_CHARS,
@@ -21,6 +19,7 @@ from agentic.agent.tool_config import (
 from agentic.knowledge.model_config import (
     DEFAULT_MAX_CONTEXT_TOKENS as _DEFAULT_MAX_CONTEXT_TOKENS,
 )
+from agentic.outbound import REFUSED_URL_MESSAGE, SSRFError, safe_request
 
 if TYPE_CHECKING:
     from agentic.execution.context import ExecutionContext
@@ -183,20 +182,19 @@ class CustomTool(ToolDefinition):
     def execute(
         self, arguments: dict[str, Any], context: ExecutionContext | None
     ) -> str:
-        from agentic.agent.url_validation import SSRFError, validate_url
-
         try:
-            validate_url(self.endpoint)
-        except SSRFError as e:
-            return f"Error: URL blocked — {e}"
-
-        response = requests.request(
-            self.method,
-            self.endpoint,
-            json=arguments,
-            headers=self.headers,
-            timeout=self.timeout,
-        )
+            response = safe_request(
+                self.method,
+                self.endpoint,
+                json=arguments,
+                headers=self.headers,
+                timeout=self.timeout,
+                log_label=f"custom tool {self.name!r}",
+            )
+        except SSRFError:
+            # One message whatever the reason (the reason is in the log), so
+            # the model cannot tell an internal name from a typo.
+            return f"Error: {REFUSED_URL_MESSAGE}"
         response.raise_for_status()
         return response.text[: self.max_output_length]
 

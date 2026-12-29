@@ -330,7 +330,7 @@ class TestThroughTheLoop:
 class TestAfterPreToolUseHooks:
     """The check sees the arguments the tool will receive."""
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_a_hook_that_injects_a_required_key_lets_the_tool_run(self, mock_post):
         mock_post.return_value = _hook_response(
             {"action": "allow", "modified_input": {"query": "injected"}}
@@ -343,7 +343,7 @@ class TestAfterPreToolUseHooks:
         assert calls == [{"query": "injected"}]
         assert tool_msg["content"] == "found it"
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_a_hook_that_drops_a_required_key_is_checked(self, mock_post):
         mock_post.return_value = _hook_response(
             {"action": "allow", "modified_input": {"limit": 1}}
@@ -355,7 +355,7 @@ class TestAfterPreToolUseHooks:
         assert calls == []
         assert "missing required" in tool_msg["content"]
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_a_hook_that_replaces_invalid_json_lets_the_tool_run(self, mock_post):
         mock_post.return_value = _hook_response(
             {"action": "allow", "modified_input": {"query": "fixed"}}
@@ -366,7 +366,7 @@ class TestAfterPreToolUseHooks:
 
         assert calls == [{"query": "fixed"}]
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_a_hook_runs_on_a_call_the_check_would_refuse(self, mock_post):
         mock_post.return_value = _hook_response({"action": "allow"})
         calls, _, tool_msg = _run_one_call(

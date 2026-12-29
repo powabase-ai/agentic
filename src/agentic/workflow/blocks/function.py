@@ -1,16 +1,49 @@
-"""Function block — executes sandboxed Python code."""
+"""Function block ("code") — runs Python code a workflow author wrote.
+
+The code runs inside the host process with exec(). The restrictions below
+(a reduced set of builtins, a dunder check, and an import list only for old
+workflows that set ``imports``) are not a security boundary. Without an
+``imports`` setting the code may import any installed module: it can run
+commands (``subprocess``), read and write files, read the process
+environment (keys included) and reach any network the process can, all as
+the process user. Code blocks are therefore off unless the operator enables
+them with ``AGENTIC_CODE_BLOCKS_ENABLED`` (``1``, ``true``, ``yes`` or ``on``,
+any case), read on every run and process-wide. Enable them only where the
+code is trusted or the process itself is isolated. While they are off a code
+block raises ``CodeBlocksDisabledError``, so the workflow stops there.
+"""
 
 from __future__ import annotations
 
 import copy
 import importlib
 import logging
+import os
 import re
 from typing import Any
 
 from agentic.workflow.block import BaseBlock, BlockInput, BlockOutput
 
 logger = logging.getLogger(__name__)
+
+CODE_BLOCKS_ENABLED_ENV = "AGENTIC_CODE_BLOCKS_ENABLED"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+CODE_BLOCKS_DISABLED_MESSAGE = (
+    "Code blocks are disabled on this deployment. An operator can enable them "
+    f"with {CODE_BLOCKS_ENABLED_ENV}=true; run untrusted code only in an "
+    "isolated sandbox."
+)
+
+
+class CodeBlocksDisabledError(RuntimeError):
+    """Raised when a code block runs while code blocks are disabled."""
+
+
+def code_blocks_enabled() -> bool:
+    """Whether the operator enabled code blocks (read from the environment now)."""
+    value = os.environ.get(CODE_BLOCKS_ENABLED_ENV, "")
+    return value.strip().lower() in _TRUTHY
+
 
 # ─── Import registry ─────────────────────────────────────────────────────────
 # key -> (module_name, alias_or_None, is_stdlib)
@@ -158,7 +191,7 @@ def _load_custom_packages(raw: str) -> dict[str, Any]:
     return result
 
 
-# Restricted builtins for sandboxed execution
+# Reduced builtins for code blocks (not a security boundary)
 _SAFE_BUILTINS = {
     "abs": abs,
     "all": all,
@@ -208,13 +241,23 @@ class FunctionBlock(BaseBlock):
     block_type = "code"
 
     async def execute(self, block_input: BlockInput) -> BlockOutput:
+        if not code_blocks_enabled():
+            # Raise, not return an error output: the engine treats a raised
+            # error as a failed block and stops, so nothing downstream runs.
+            logger.warning(
+                "Code block refused: code blocks are disabled (%s is not set)",
+                CODE_BLOCKS_ENABLED_ENV,
+            )
+            raise CodeBlocksDisabledError(CODE_BLOCKS_DISABLED_MESSAGE)
+
         code = self.config.get("code", "")
         if not code.strip():
             return BlockOutput(data={"output": None})
 
         resolved_code = code
 
-        # Check for dunder attribute access (sandbox escape vector)
+        # Refuse dunder attribute access (a common way past the reduced
+        # builtins; this does not make the code safe)
         dunder_error = _check_dunder_access(resolved_code)
         if dunder_error:
             return BlockOutput(
@@ -223,19 +266,19 @@ class FunctionBlock(BaseBlock):
                 error=dunder_error,
             )
 
-        # Build sandbox environment
-        sandbox: dict[str, Any] = {"__builtins__": dict(_SAFE_BUILTINS)}
+        # Build the code's globals
+        namespace: dict[str, Any] = {"__builtins__": dict(_SAFE_BUILTINS)}
         # Expose block outputs as variables
         for block_id, output in block_input.block_outputs.items():
             safe_name = block_id.replace("-", "_")
-            sandbox[safe_name] = output
+            namespace[safe_name] = output
         # Expose input data
-        sandbox["input_data"] = copy.deepcopy(block_input.block_outputs)
+        namespace["input_data"] = copy.deepcopy(block_input.block_outputs)
 
         # Backward compat: old workflows with explicit imports config
         selected = self.config.get("imports")
         if selected is not None:
-            sandbox.update(_load_imports(selected))
+            namespace.update(_load_imports(selected))
             custom_raw = self.config.get("custom_packages", "")
             if not isinstance(custom_raw, str):
                 logger.warning(
@@ -244,17 +287,17 @@ class FunctionBlock(BaseBlock):
                 )
                 custom_raw = ""
             if custom_raw:
-                sandbox.update(_load_custom_packages(custom_raw))
+                namespace.update(_load_custom_packages(custom_raw))
         else:
             # New behavior: parse imports from code
             registry_keys, custom_modules = _parse_imports_from_code(code)
-            sandbox.update(_load_imports(registry_keys))
+            namespace.update(_load_imports(registry_keys))
             if custom_modules:
                 # Map import names to pip names where needed
                 pip_specs = []
                 for mod in custom_modules:
                     pip_specs.append(_IMPORT_TO_PIP.get(mod, mod))
-                sandbox.update(_load_custom_packages(",".join(pip_specs)))
+                namespace.update(_load_custom_packages(",".join(pip_specs)))
 
         # Build a controlled __import__ that only allows modules the user
         # explicitly imported or that are in the registry / stdlib safe-list.
@@ -280,11 +323,11 @@ class FunctionBlock(BaseBlock):
                 )
             return importlib.__import__(name, globals, locals, fromlist, level)
 
-        sandbox["__builtins__"]["__import__"] = _controlled_import
+        namespace["__builtins__"]["__import__"] = _controlled_import
 
         try:
-            exec(resolved_code, sandbox)  # noqa: S102
-            result = sandbox.get("output", sandbox.get("result"))
+            exec(resolved_code, namespace)  # noqa: S102
+            result = namespace.get("output", namespace.get("result"))
             return BlockOutput(data={"output": result})
         except Exception as e:
             logger.error("Function block execution failed: %s", e)

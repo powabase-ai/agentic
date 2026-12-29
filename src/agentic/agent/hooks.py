@@ -10,6 +10,7 @@ from typing import Any
 import requests
 
 from agentic.agent.rules import evaluate_rules
+from agentic.outbound import REFUSED_URL_MESSAGE, SSRFError, safe_request
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ def run_hooks(
                 status = hook_result.status or "succeeded"
             elif hook.type == "http":
                 hook_result = _execute_http_hook(
-                    hook.config, event, tool_name, data, output, context
+                    hook.config, event, tool_name, data, output, context, hook.id
                 )
                 status = hook_result.status or "succeeded"
             elif hook.type == "approval":
@@ -140,8 +141,9 @@ def run_hooks(
         except Exception as e:
             # Gating hooks (rule/approval) fail CLOSED on a dispatch error — a
             # malformed compliance gate must deny, not silently allow. http
-            # stays fail-open (its own request failures are already handled
-            # internally with fail-open; only a pre-request raise reaches here).
+            # stays fail-open (its own request failures are handled inside
+            # _execute_http_hook, where a refused URL on an event that can
+            # block fails closed; only a pre-request raise reaches here).
             fail_closed = hook.type in ("rule", "approval")
             logger.warning(
                 "Hook execution raised for event=%s type=%s (%s): %s",
@@ -239,6 +241,7 @@ def _execute_http_hook(
     data: dict,
     output: str | None,
     context: Any = None,
+    hook_id: str | None = None,
 ) -> HookResult:
     url = config.get("url")
     if not url:
@@ -260,21 +263,30 @@ def _execute_http_hook(
             # invite tenant webhooks to branch on something that can never occur.
         }
 
+    # A hook on an event that can block is a gate: if its URL is refused, the
+    # gate could not be asked, so it denies (fail closed). A hook on a
+    # notify-only event fails open, as on any other HTTP failure.
+    fail_closed = event not in NON_BLOCKING_HOOK_EVENTS
     try:
-        from agentic.agent.url_validation import SSRFError, validate_url
-
         try:
-            validate_url(url)
-        except SSRFError as e:
-            # Fail-open like every other http failure: the SSRF guard already
-            # prevented the request, so the security win is preserved — aborting
-            # the whole run on top of that would let a URL typo brick every run.
-            logger.warning("Hook URL blocked by SSRF protection (fail-open): %s", e)
-            return HookResult(
-                blocked=False, message=f"Hook URL blocked: {e}", status="failed"
+            response = safe_request(
+                "POST",
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout,
+                log_label=(
+                    f"hook {hook_id!r} on {event}, "
+                    f"{'fail-closed: denied' if fail_closed else 'fail-open'}"
+                ),
             )
-
-        response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        except SSRFError:
+            # The refusal and its reason are logged once by safe_request.
+            return HookResult(
+                blocked=fail_closed,
+                message=f"Hook URL blocked: {REFUSED_URL_MESSAGE}",
+                status="failed",
+            )
         if response.status_code == 200:
             body = response.json()
             action = body.get("action", "allow")

@@ -16,10 +16,12 @@ dependencies = [
     "mistralai>=1.0.0",  # Still needed by PDF extractor
     "tiktoken>=0.7.0",
     "httpx>=0.27.0",
+    "httpcore>=1.0,<2",  # agentic.outbound pins httpx connections through httpcore's NetworkBackend
     "pydantic>=2.0.0",
     "langchain-text-splitters>=1.1.0,<1.2",  # markdown_header.py overrides 1.1.x private methods
     "pyyaml>=6.0.0",
     "requests>=2.31.0",
+    "urllib3>=1.26,<3",  # agentic.outbound pins requests connections through urllib3's _new_conn / pool_classes_by_scheme (checked at import)
     "beautifulsoup4>=4.12.0",
     "markitdown[xlsx,xls]>=0.1.0",
     "opendataloader-pdf>=2.2.0",
@@ -47,6 +49,7 @@ rerankers = [
 
 [dependency-groups]
 dev = [
+    "cryptography>=41.0.0",  # tests/test_outbound.py builds self-signed certificates
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "pytest-mock>=3.14.0",

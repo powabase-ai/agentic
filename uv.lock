@@ -1644,10 +1644,11 @@ wheels = [
 
 [[package]]
 name = "powabase-agentic"
-version = "0.13.0"
+version = "0.13.1"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "langchain-text-splitters" },
     { name = "litellm" },
@@ -1668,6 +1669,7 @@ dependencies = [
     { name = "scipy" },
     { name = "seaborn" },
     { name = "tiktoken" },
+    { name = "urllib3" },
 ]
 
 [package.optional-dependencies]
@@ -1677,6 +1679,7 @@ rerankers = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "cryptography" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-mock" },
@@ -1687,6 +1690,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
+    { name = "httpcore", specifier = ">=1.0,<2" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "langchain-text-splitters", specifier = ">=1.1.0,<1.2" },
     { name = "litellm", specifier = ">=1.103.2,<1.109" },
@@ -1707,12 +1711,14 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.12.0" },
     { name = "seaborn", specifier = ">=0.13.0" },
     { name = "tiktoken", specifier = ">=0.7.0" },
+    { name = "urllib3", specifier = ">=1.26,<3" },
     { name = "zeroentropy", marker = "extra == 'rerankers'", specifier = ">=0.1.0a1" },
 ]
 provides-extras = ["rerankers"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cryptography", specifier = ">=41.0.0" },
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", specifier = ">=0.23.0" },
     { name = "pytest-mock", specifier = ">=3.14.0" },

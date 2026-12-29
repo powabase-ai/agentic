@@ -2,9 +2,8 @@
 
 import pytest
 
-from agentic.workflow.block import BlockInput, BlockOutput
+from agentic.workflow.block import BlockInput
 from agentic.workflow.blocks.platform_api import PlatformAPIBlock
-
 
 # ---------------------------------------------------------------------------
 # Route mapping tests
@@ -184,6 +183,35 @@ class TestErrorHandling:
         method, path = block._resolve_route("agents", "get", "my-agent-id")
         assert "my-agent-id" in path
         assert "{id}" not in path
+
+    @pytest.mark.parametrize(
+        "resource_id, expected",
+        [
+            ("../../admin", "/api/agents/..%2F..%2Fadmin/run"),
+            ("x?y=1#z", "/api/agents/x%3Fy%3D1%23z/run"),
+            ("a b", "/api/agents/a%20b/run"),
+        ],
+    )
+    def test_resource_id_is_one_quoted_path_segment(self, resource_id, expected):
+        block = PlatformAPIBlock(config={})
+        _method, path = block._resolve_route("agents", "run", resource_id)
+        assert path == expected
+
+    @pytest.mark.parametrize("resource_id", [".", "..", " .. "])
+    def test_dot_segments_are_refused(self, resource_id):
+        block = PlatformAPIBlock(config={})
+        with pytest.raises(ValueError, match="resource_id"):
+            block._resolve_route("agents", "get", resource_id)
+
+    def test_row_id_is_one_quoted_path_segment(self):
+        block = PlatformAPIBlock(config={"db_table": "orders", "db_row_id": "1/../2"})
+        _method, path = block._resolve_route("database", "get", None, {})
+        assert path == "/api/database/tables/orders/1%2F..%2F2"
+
+    def test_row_id_dot_segment_is_refused(self):
+        block = PlatformAPIBlock(config={"db_table": "orders", "db_row_id": ".."})
+        with pytest.raises(ValueError, match="db_row_id"):
+            block._resolve_route("database", "get", None, {})
 
 
 # ---------------------------------------------------------------------------

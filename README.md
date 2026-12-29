@@ -11,7 +11,7 @@ The agent/knowledge/orchestration/workflow engine that powers the [Powabase](htt
 - **Multi-Model Support**: Uses [litellm](https://github.com/BerriAI/litellm) for 100+ LLM providers
 - **Type-Safe**: Full type hints and dataclass-based outputs
 - **Orchestration**: Multi-agent coordination (sequential, supervisor, router, parallel)
-- **Workflow**: Multi-step pipelines with conditional logic, loops, and a sandboxed code-execution block
+- **Workflow**: Multi-step pipelines with conditional logic, loops, and a code-execution block (off by default; runs in-process, not sandboxed)
 
 ## Installation
 
@@ -158,6 +158,45 @@ If the provider still refuses a request for its size in bytes, the run sends it 
 
 For the context-window budget, an agent run counts everything it has already sent as the provider reported it (`prompt_tokens` plus the reply's `completion_tokens`) and estimates only what was appended since. When a message that was sent is changed in place afterwards (an old tool result pruned, an image swapped for the note), the reported count is kept and adjusted by the estimated difference. After a summary, after a truncation that dropped messages, after a switch to another model, and when the provider reports no usage, the run falls back to its own estimate until the next call reports usage. An image not yet sent is estimated from its pixel dimensions, read from the data URL's header (about width × height / 750 tokens, bounded at 85 and 4,784), and never from its encoded size; when the dimensions cannot be read it counts 1,600.
 
+Requests to URLs a user configures (a `CustomTool` endpoint, an HTTP hook, an MCP server, a workflow API call block, a reranker's `api_base`) reach public addresses only. The host is resolved once, every address it resolves to must be public, and the connection goes to a checked address without a second lookup; for https the certificate is still verified against the host name. Redirects are followed by agentic, not by requests, at most 5, and each one is checked the same way. The API call block and a reranker's `api_base` never follow a redirect: the API call block returns it to the workflow. Not public: private, loopback, link-local, shared (`100.64.0.0/10`), multicast, reserved, documentation and unspecified addresses, Azure's platform address `168.63.129.16`, and IPv6 addresses that carry one of them (IPv4-mapped, NAT64; 6to4 and Teredo are always refused). A URL that other HTTP clients could read differently is refused too: one with a backslash, a control character or whitespace, or whose host as `urllib.parse.urlsplit` reads it is not the host that is checked.
+
+Every refused URL gets the same message, whatever the reason (an internal address, a host that does not resolve, a malformed URL): `This URL can't be reached: its host does not resolve to a public address.` (`agentic.outbound.REFUSED_URL_MESSAGE`). So a user cannot tell an internal host name from a typo. A custom tool returns `Error: ` and that message to the model. The reason is logged once per refusal at WARNING by `agentic.outbound`, with the host, the redirect hop and the caller (tool name, hook id and event); it can name the internal address the host resolved to, and it never includes the path or query. An HTTP hook on an event that can block (`OnRunStart`, `PreToolUse`, `OnDelegation`, `PreResponse`) denies when its URL is refused, with the message `Hook URL blocked: ` and the message above. A hook on `PostToolUse` or `OnRunComplete` fails open, and so does any other HTTP failure of a hook.
+
+Proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`) and netrc are not used for these requests, because a proxy would resolve the host itself; `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` still are. On a redirect, `Cookie` and `Proxy-Authorization` headers are dropped, and `Authorization` too when the redirect goes to another host. Other headers (an `X-API-Key`, say) do go to the next host, as with requests. The API call block's timeout bounds the whole request, body included, and is capped at 300 seconds; its response body is capped at 10 MiB.
+
+A host application can make its own requests the same way: `agentic.outbound.safe_request(method, url, **requests_kwargs)` takes the arguments of `requests.request` and returns a `requests.Response` (plus `total_timeout`, `max_body_bytes` and `log_label`); `agentic.outbound.pinned_httpx_client(url)` returns an `httpx.Client` that sends only to the checked address of `url`, for a library that takes its own client; and `agentic.outbound.check_url(url)` only checks. They raise `agentic.outbound.SSRFError` (a `ValueError`; `reason` holds the reason, for logs). `check_url` alone does not protect a request made later with another client: the host can resolve differently by then, or redirect.
+
+These calls are not checked by agentic, so a host must not let users set them, or must check them itself: an embedder's `api_base` (`LiteLLMEmbedder` hands it to litellm, which follows redirects), and the `*_base_url` endpoints the document extractors read from `provider_keys` (`paddleocr_base_url`, `lighton_base_url`, `llamaparse_base_url`), which they call with plain requests. Take those from the environment, or strip them from a user's `provider_keys`.
+
+A model name that contains `://` is refused before it reaches litellm (`agentic.outbound.UnsafeModelIdentifierError`, a `ValueError`; `check_model_identifier(model)` checks one): litellm uses names such as `huggingface/http://host/...` as the endpoint to call. This applies to agent and other completion calls, `LiteLLMEmbedder` and `LiteLLMReranker`.
+
+`LiteLLMReranker` takes an `api_base` only for the providers whose litellm rerank call can use the pinned client (`agentic.knowledge.reranker.litellm.PINNABLE_RERANK_PROVIDERS`: `azure_ai`, `cohere`, `dashscope`, `deepinfra`, `fireworks_ai`, `hosted_vllm`, `huggingface`, `infinity`, `jina_ai`, `litellm_proxy`, `nvidia_nim`, `voyage`). With any other provider (`together_ai`, `bedrock`, ...) an `api_base` raises `ValueError`.
+
+A self-hosted deployment that calls its own internal services on purpose lists them in `AGENTIC_OUTBOUND_ALLOW`, comma-separated: networks or addresses (`10.20.0.0/16`, `192.168.1.5`, `fd00::/8`), whose addresses are then allowed, and exact host names (`tools.internal.example`), allowed whatever they resolve to (no wildcards; a sub-domain is not included). Entries take no scheme and no port. The list applies to the whole process (every user of the deployment) and to redirect targets too. It is read on every request and is empty by default, so nothing private is allowed. An entry that is not a valid network (a network with bits set after its prefix, such as `10.0.0.5/24`, is not) and not a plain host name is ignored with a warning, logged once per value; `0.0.0.0/0` and `::/0` are kept but warned about, since they turn the check off.
+
+Uploaded docx and pptx files are converted to PDF with LibreOffice. Before that, every external relationship (a linked image, template or sub-document, a hyperlink target) is removed from the file, and LibreOffice runs with its proxy settings pointed at a closed local port, so the conversion fetches nothing a document names. A file that is not a zip package is refused. Where you can, also run the converter without network access.
+
+Workflow code blocks (block type `code`, and its old name `function`) are off unless the operator sets `AGENTIC_CODE_BLOCKS_ENABLED` to `1`, `true`, `yes` or `on` (any case); unset or any other value leaves them off. It is read on every run and applies to the whole process. While they are off, a code block raises `agentic.workflow.blocks.CodeBlocksDisabledError` (a `RuntimeError`, with a message saying that code blocks are disabled on this deployment): the workflow reports a block error and nothing after that block runs. An empty code block fails the same way. A code block runs its Python inside the process that runs the workflow, with `exec()`. Its restrictions (a reduced set of builtins, a check for dunder names, and an import list only for old workflows that set `imports`) are not a security boundary. Without an `imports` setting the code can import any installed module, so it can run commands, read and write files, read the process's environment (including any keys in it) and reach whatever network the process can, all as the process user. Enable code blocks only where everyone who can write a workflow is trusted with that process, or where the process itself runs in an isolated sandbox. A host application can ask with `agentic.workflow.blocks.code_blocks_enabled()`.
+
+## Upgrade notes
+
+### 0.14.0
+
+These changes can break an existing setup:
+
+- **Workflow code blocks are off by default.** Set `AGENTIC_CODE_BLOCKS_ENABLED=true` to keep running them (only where the code is trusted, see above). While they are off a code block fails the workflow at that block.
+- **Internal URLs are refused.** Custom tools, HTTP hooks, MCP servers, workflow API call blocks and a reranker's `api_base` can no longer reach private, loopback, link-local or other non-public addresses, directly or through a redirect or DNS. List internal services you call on purpose in `AGENTIC_OUTBOUND_ALLOW`.
+- **These calls ignore `HTTP_PROXY` / `HTTPS_PROXY`.** A deployment that can reach the internet only through a proxy can no longer reach custom tool, hook or MCP URLs.
+- **An HTTP hook on a blocking event denies when its URL is refused** (an internal host, a host that does not resolve). Before, the action went ahead. Hooks on `PostToolUse` and `OnRunComplete` still fail open.
+- **One message for every refused URL**, `agentic.outbound.REFUSED_URL_MESSAGE`. A custom tool now returns `Error: ` and that message instead of `Error: URL blocked — ...`. Code that matched the old texts (`URL targets an internal or non-public address`, `Could not resolve the URL's host`) should check for `SSRFError` instead; the reason is in `SSRFError.reason` and the log.
+- **A URL with a backslash, a control character or whitespace is refused**, even if requests would have sent it.
+- **A model name containing `://` is refused** (`UnsafeModelIdentifierError`).
+- **`LiteLLMReranker` refuses an `api_base`** for a provider outside `PINNABLE_RERANK_PROVIDERS`, and never follows a redirect from one.
+- **docx and pptx conversion drops external links** and refuses a file that is not a zip package.
+- **API call block:** its timeout now bounds the whole request and is capped at 300 seconds; a response body over 10 MiB is an error.
+- **Platform API block:** a `resource_id` or `db_row_id` is sent as one quoted path segment; `.` and `..` are refused.
+- New dependencies: `urllib3` and `httpcore` are declared (they were already installed with requests and httpx).
+
 ## Core Concepts
 
 ### Agent
@@ -209,7 +248,7 @@ agentic/src/agentic/
 │   ├── output.py    # AgentOutput dataclass
 │   └── session.py   # AgentSession for history
 ├── orchestration/   # Multi-agent coordination (sequential, supervisor, router, parallel)
-├── workflow/        # Pipeline execution (blocks, conditions, sandboxed functions)
+├── workflow/        # Pipeline execution (blocks, conditions, code blocks)
 └── execution/       # Shared infrastructure
     ├── context.py   # ExecutionContext
     ├── status.py    # ExecutionStatus enum

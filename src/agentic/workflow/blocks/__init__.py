@@ -1,16 +1,20 @@
 """Workflow block implementations."""
 
+from agentic.workflow.block import BlockRegistry
 from agentic.workflow.blocks.agent import AgentBlock
 from agentic.workflow.blocks.api_call import APICallBlock
 from agentic.workflow.blocks.condition import ConditionBlock
-from agentic.workflow.blocks.function import FunctionBlock
-from agentic.workflow.blocks.response import ResponseBlock
+from agentic.workflow.blocks.function import (
+    CodeBlocksDisabledError,
+    FunctionBlock,
+    code_blocks_enabled,
+)
+from agentic.workflow.blocks.orchestration import OrchestrationBlock
 from agentic.workflow.blocks.platform_api import PlatformAPIBlock
+from agentic.workflow.blocks.response import ResponseBlock
 from agentic.workflow.blocks.split import SplitBlock
 from agentic.workflow.blocks.starter import StarterBlock
-from agentic.workflow.blocks.orchestration import OrchestrationBlock
 from agentic.workflow.blocks.webhook import WebhookBlock
-from agentic.workflow.block import BlockRegistry
 
 # Auto-register all block types
 BlockRegistry.register("starter", StarterBlock)
@@ -31,6 +35,8 @@ __all__ = [
     "WebhookBlock",
     "AgentBlock",
     "FunctionBlock",
+    "CodeBlocksDisabledError",
+    "code_blocks_enabled",
     "ConditionBlock",
     "APICallBlock",
     "PlatformAPIBlock",

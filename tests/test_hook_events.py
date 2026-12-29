@@ -171,7 +171,7 @@ class TestOnDelegationFiring:
 
 
 class TestHookResultEventEmission:
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_preresponse_modify_emits_hook_result_event(self, mock_post, mock_litellm):
         # Webhook rewrites the final answer.
         mock_post.return_value = MagicMock(
@@ -202,7 +202,7 @@ class TestHookResultEventEmission:
         # (an `event` key would clobber the SSE envelope label downstream).
         assert all("event" not in e for e in hook_results)
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_onrunstart_allow_emits_hook_result_event(self, mock_post, mock_litellm):
         # Webhook allows the run to proceed (non-blocking).
         mock_post.return_value = MagicMock(
@@ -236,7 +236,7 @@ class TestFalsyModificationAppliedEndToEnd:
     redaction that never happened.
     """
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_preresponse_empty_output_suppresses_answer(self, mock_post, mock_litellm):
         mock_litellm.completion.return_value = _mock_response(
             "The claimant's SSN is 123-45-6789."
@@ -372,7 +372,7 @@ class TestEveryFireSiteEmitsAuditRecords:
                 position=0,
             )
         ]
-        with patch("agentic.agent.hooks.requests.post") as mock_post:
+        with patch("agentic.agent.hooks.safe_request") as mock_post:
             mock_post.return_value = MagicMock(
                 status_code=200, json=MagicMock(return_value={"action": "allow"})
             )
@@ -395,7 +395,7 @@ class TestEveryFireSiteEmitsAuditRecords:
                 position=0,
             )
         ]
-        with patch("agentic.agent.hooks.requests.post") as mock_post:
+        with patch("agentic.agent.hooks.safe_request") as mock_post:
             mock_post.return_value = MagicMock(
                 status_code=200, json=MagicMock(return_value={"action": "allow"})
             )
@@ -512,7 +512,7 @@ class TestFalsyModificationAtToolSites:
                 position=0,
             )
         ]
-        with patch("agentic.agent.hooks.requests.post") as mock_post:
+        with patch("agentic.agent.hooks.safe_request") as mock_post:
             mock_post.return_value = MagicMock(
                 status_code=200,
                 json=MagicMock(return_value={"action": "modify", "modified_input": {}}),
@@ -549,7 +549,7 @@ class TestFalsyModificationAtToolSites:
                 position=0,
             )
         ]
-        with patch("agentic.agent.hooks.requests.post") as mock_post:
+        with patch("agentic.agent.hooks.safe_request") as mock_post:
             mock_post.return_value = MagicMock(
                 status_code=200,
                 json=MagicMock(

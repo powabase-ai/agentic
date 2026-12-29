@@ -49,6 +49,7 @@ from litellm.utils import get_optional_params
 from agentic.llm.provider_keys import scoped_key_for_model
 from agentic.llm.retired_models import resolve as resolve_retired
 from agentic.llm.setup import OPENAI_LIKE_PROVIDER_KEY_ENVS, OPENAI_LIKE_PROVIDERS
+from agentic.outbound import check_model_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,12 @@ def api_key_kwargs(model: str, api_key: str | None) -> dict:
     Inside :func:`agentic.llm.provider_keys.provider_keys_scope`, a key the
     scope has for ``model``'s provider comes first, for every provider: it
     replaces ``api_key``, so the call is never made with another key.
+
+    Every completion call agentic makes builds its kwargs here, so this is
+    also where a model name that is a URL is refused
+    (``agentic.outbound.UnsafeModelIdentifierError``): litellm would call it.
     """
+    check_model_identifier(model)
     scoped = scoped_key_for_model(model)
     if scoped is not None:
         return {"api_key": scoped}

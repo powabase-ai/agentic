@@ -10,7 +10,7 @@ from agentic.mcp.client import McpError, call_mcp_tool, discover_mcp_tools
 
 
 class TestDiscoverMcpTools:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_returns_tools(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -70,7 +70,7 @@ class TestDiscoverMcpTools:
         assert tools[2].destructive_hint is True
         assert tools[2].read_only_hint is False
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_empty_server(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -86,7 +86,7 @@ class TestDiscoverMcpTools:
         tools = discover_mcp_tools(server_url="https://mcp.example.com")
         assert tools == []
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_transport_error(self, mock_post):
         mock_post.side_effect = Exception("Connection refused")
         with pytest.raises(McpError) as exc:
@@ -95,7 +95,7 @@ class TestDiscoverMcpTools:
 
 
 class TestCallMcpTool:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_returns_text_result(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -124,7 +124,7 @@ class TestCallMcpTool:
         assert call_body["params"]["name"] == "create_issue"
         assert call_body["params"]["arguments"] == {"title": "Bug report"}
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_handles_multiple_content_blocks(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -150,7 +150,7 @@ class TestCallMcpTool:
         )
         assert result == "Part 1. Part 2."
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_handles_error_response(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -172,7 +172,7 @@ class TestCallMcpTool:
         assert result.startswith("Error")
         assert "Invalid request" in result
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_handles_connection_error(self, mock_post):
         mock_post.side_effect = Exception("Connection refused")
         result = call_mcp_tool(
@@ -187,7 +187,7 @@ class TestCallMcpTool:
 class TestStreamableHttpHeaders:
     ACCEPT = "application/json, text/event-stream"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_sends_accept_header(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -199,7 +199,7 @@ class TestStreamableHttpHeaders:
         discover_mcp_tools(server_url="https://mcp.example.com")
         assert mock_post.call_args.kwargs["headers"]["Accept"] == self.ACCEPT
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_sends_accept_header(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -215,7 +215,7 @@ class TestStreamableHttpHeaders:
         call_mcp_tool(server_url="https://mcp.example.com", tool_name="t", arguments={})
         assert mock_post.call_args.kwargs["headers"]["Accept"] == self.ACCEPT
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_caller_headers_preserved_but_accept_wins(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -249,7 +249,7 @@ SSE_CALL_BODY = (
 
 
 class TestSseFramedResponses:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_parses_sse_body(self, mock_post):
         mock_post.return_value = _sse_response(SSE_TOOLS_BODY)
         tools = discover_mcp_tools(server_url="https://mcp.example.com")
@@ -257,7 +257,7 @@ class TestSseFramedResponses:
         assert tools[0].name == "search"
         assert tools[0].input_schema == {"type": "object"}
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_parses_sse_body(self, mock_post):
         mock_post.return_value = _sse_response(SSE_CALL_BODY)
         result = call_mcp_tool(
@@ -274,7 +274,7 @@ HTTP_406_BODY = (
 
 
 class TestErrorSurfacing:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_http_error(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=406,
@@ -286,7 +286,7 @@ class TestErrorSurfacing:
         assert "406" in str(exc.value)
         assert "Not Acceptable" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_jsonrpc_error(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -303,7 +303,7 @@ class TestErrorSurfacing:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "Method not found" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_returns_error_string_on_http_error(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=406,
@@ -323,21 +323,21 @@ class TestErrorSurfacing:
 
 
 class TestUnparseableResponses:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_sse_stream_without_data_frame(self, mock_post):
         mock_post.return_value = _sse_response("event: message\n\n")
         with pytest.raises(McpError) as exc:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "no data frame" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_unparseable_sse_data_frame(self, mock_post):
         mock_post.return_value = _sse_response("event: message\ndata: not-json\n\n")
         with pytest.raises(McpError) as exc:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "unparseable SSE data frame" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_non_json_body(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -350,7 +350,7 @@ class TestUnparseableResponses:
 
 
 class TestMalformedSuccessPayloads:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_tool_entry_missing_name(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -366,7 +366,7 @@ class TestMalformedSuccessPayloads:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_error_member_not_a_dict(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -376,7 +376,7 @@ class TestMalformedSuccessPayloads:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_tools_entry_not_a_dict(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -392,7 +392,7 @@ class TestMalformedSuccessPayloads:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_result_that_is_a_string(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -402,7 +402,7 @@ class TestMalformedSuccessPayloads:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_result_that_is_a_list(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -412,7 +412,7 @@ class TestMalformedSuccessPayloads:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_result_that_is_null(self, mock_post):
         # `.get("result", {})` returns None here because the key IS present
         # with a null value — the {} default never applies.
@@ -428,7 +428,7 @@ class TestMalformedSuccessPayloads:
 class TestNonDictEnvelopes:
     """A 2xx body that decodes to valid JSON that isn't a JSON object at all."""
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_null_body(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -438,7 +438,7 @@ class TestNonDictEnvelopes:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_integer_body(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -448,7 +448,7 @@ class TestNonDictEnvelopes:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_list_body(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -458,7 +458,7 @@ class TestNonDictEnvelopes:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_string_body(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -468,7 +468,7 @@ class TestNonDictEnvelopes:
         with pytest.raises(McpError):
             discover_mcp_tools(server_url="https://mcp.example.com")
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_null_sse_body(self, mock_post):
         # json.loads("null") returns None, so the SSE branch needs the same
         # non-dict guard as the resp.json() branch.
@@ -510,7 +510,7 @@ class TestSseResponseSelection:
     first frame. Compliant servers (FastMCP among them) interleave
     notifications on the POST stream before the response."""
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_skips_notifications_before_the_response(self, mock_post):
         mock_post.return_value = _sse_response(SSE_NOTIFICATIONS_THEN_CALL_RESPONSE)
         result = call_mcp_tool(
@@ -518,7 +518,7 @@ class TestSseResponseSelection:
         )
         assert result == "final answer"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_skips_notifications_before_the_response(self, mock_post):
         body = (
             "event: message\n"
@@ -534,7 +534,7 @@ class TestSseResponseSelection:
         tools = discover_mcp_tools(server_url="https://mcp.example.com")
         assert [t.name for t in tools] == ["search"]
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_stream_of_only_notifications_raises(self, mock_post):
         body = (
             "event: message\n"
@@ -547,7 +547,7 @@ class TestSseResponseSelection:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "no envelope answering request id" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_matching_envelope_with_neither_result_nor_error_raises(self, mock_post):
         mock_post.return_value = _sse_response(
             'event: message\ndata: {"jsonrpc": "2.0", "id": 1}\n\n'
@@ -556,7 +556,7 @@ class TestSseResponseSelection:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "neither result nor error" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_json_body_with_neither_result_nor_error_raises(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -567,7 +567,7 @@ class TestSseResponseSelection:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "neither result nor error" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_request_id_less_error_envelope_is_accepted(self, mock_post):
         # JSON-RPC permits id:null on an error when the server could not
         # read the request id.
@@ -581,7 +581,7 @@ class TestSseResponseSelection:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "Parse error" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_multi_line_data_frame_joins_with_newlines(self, mock_post):
         # The SSE spec joins an event's data: lines with \n before dispatch.
         mock_post.return_value = _sse_response(
@@ -595,7 +595,7 @@ class TestSseResponseSelection:
 
 
 class TestSseCharset:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_bare_event_stream_content_type_decodes_as_utf8(self, mock_post):
         # The SSE spec mandates UTF-8. Without this a bare text/event-stream
         # content type makes requests fall back to ISO-8859-1 and mojibake
@@ -612,7 +612,7 @@ class TestSseCharset:
         assert tools[0].name == "café"
         assert tools[0].description == "über ✓"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_non_utf8_sse_stream_raises(self, mock_post):
         resp = requests.Response()
         resp.status_code = 200
@@ -625,7 +625,7 @@ class TestSseCharset:
 
 
 class TestRequestShape:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_sends_tools_list_method(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -637,7 +637,7 @@ class TestRequestShape:
         discover_mcp_tools(server_url="https://mcp.example.com")
         assert mock_post.call_args.kwargs["json"]["method"] == "tools/list"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_timeout_reaches_requests_as_a_keyword(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -649,7 +649,7 @@ class TestRequestShape:
         discover_mcp_tools(server_url="https://mcp.example.com", timeout=7)
         assert mock_post.call_args.kwargs["timeout"] == 7
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_timeout_reaches_requests_as_a_keyword(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -672,7 +672,7 @@ class TestRequestShape:
 
 
 class TestCallErrorPathRobustness:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_survives_error_member_that_is_a_string(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -686,7 +686,7 @@ class TestCallErrorPathRobustness:
         assert "has no attribute" not in result
         assert "boom" in result
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_ignores_non_dict_content_blocks(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -706,7 +706,7 @@ class TestCallErrorPathRobustness:
         )
         assert result == "kept"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_error_return_is_logged(self, mock_post, caplog):
         mock_post.side_effect = Exception("Connection refused")
         with caplog.at_level("WARNING", logger="agentic.mcp.client"):
@@ -716,7 +716,7 @@ class TestCallErrorPathRobustness:
         assert result.startswith("Error")
         assert any("Connection refused" in r.message for r in caplog.records)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_jsonrpc_error_is_logged(self, mock_post, caplog):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -741,7 +741,7 @@ class TestToolExecutionErrors:
     result.isError — not as JSON-RPC errors. FastMCP and the official SDK
     report every tool exception this way."""
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_is_error_result_returns_an_error_string(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -765,7 +765,7 @@ class TestToolExecutionErrors:
         assert result.startswith("Error")
         assert "the database is on fire" in result
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_is_error_with_empty_content_is_not_a_success(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -784,7 +784,7 @@ class TestToolExecutionErrors:
         assert result.startswith("Error")
         assert result != "(empty response)"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_is_error_false_stays_a_success(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -811,7 +811,7 @@ class TestLazyFrameDecoding:
     arrived — a truncated trailing frame is what a dropped connection
     looks like."""
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_truncated_frame_after_the_answer_is_ignored(self, mock_post):
         mock_post.return_value = _sse_response(
             "event: message\n"
@@ -823,7 +823,7 @@ class TestLazyFrameDecoding:
         )
         assert discover_mcp_tools(server_url="https://mcp.example.com") == []
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_junk_frame_before_the_answer_is_skipped(self, mock_post):
         mock_post.return_value = _sse_response(
             "event: message\n"
@@ -835,14 +835,14 @@ class TestLazyFrameDecoding:
         )
         assert discover_mcp_tools(server_url="https://mcp.example.com") == []
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_junk_only_stream_still_reports_the_parse_failure(self, mock_post):
         mock_post.return_value = _sse_response("event: message\ndata: not-json\n\n")
         with pytest.raises(McpError) as exc:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "unparseable SSE data frame" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_utf8_bom_is_tolerated(self, mock_post):
         resp = requests.Response()
         resp.status_code = 200
@@ -858,7 +858,7 @@ class TestIdCorrelationRejects:
     """Pin the predicate in the rejecting direction — a matcher replaced
     with `True` must fail these."""
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_wrong_id_before_the_right_one_is_skipped(self, mock_post):
         mock_post.return_value = _sse_response(
             "event: message\n"
@@ -873,7 +873,7 @@ class TestIdCorrelationRejects:
         tools = discover_mcp_tools(server_url="https://mcp.example.com")
         assert [t.name for t in tools] == ["right"]
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_lone_wrong_id_envelope_raises(self, mock_post):
         mock_post.return_value = _sse_response(
             "event: message\n"
@@ -884,7 +884,7 @@ class TestIdCorrelationRejects:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "no envelope answering request id" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_exact_id_match_beats_an_earlier_idless_error(self, mock_post):
         # An id:null error is a fallback for when the server could not read
         # our id — it must not preempt a real answer later in the stream.
@@ -904,7 +904,7 @@ class TestNullToolFields:
     """Present-but-null fields on a tool entry must not poison discovery
     or flow through to the LLM provider as nulls."""
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_null_annotations_on_one_tool_does_not_kill_the_list(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -929,7 +929,7 @@ class TestNullToolFields:
         assert tools[0].read_only_hint is False
         assert tools[0].destructive_hint is False
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_null_description_and_schema_get_defaults(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -951,7 +951,7 @@ class TestNullToolFields:
         assert tools[0].input_schema == {"type": "object"}
 
     @pytest.mark.parametrize("bad_name", [None, "", 7])
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_invalid_name_raises(self, mock_post, bad_name):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -971,7 +971,7 @@ class TestNullToolFields:
 
 
 class TestErrorDetails:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_error_includes_the_jsonrpc_code(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -988,7 +988,7 @@ class TestErrorDetails:
             discover_mcp_tools(server_url="https://mcp.example.com")
         assert "-32601" in str(exc.value)
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_call_error_includes_the_jsonrpc_code(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -1006,7 +1006,7 @@ class TestErrorDetails:
         )
         assert "-32602" in result
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_non_mapping_headers_message_names_the_headers(self, mock_post):
         with pytest.raises(McpError) as exc:
             discover_mcp_tools(
@@ -1017,7 +1017,7 @@ class TestErrorDetails:
 
 
 class TestCharsetAndTimeoutDefaults:
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_explicit_utf8_charset_also_decodes(self, mock_post):
         body = (
             "event: message\n"
@@ -1029,7 +1029,7 @@ class TestCharsetAndTimeoutDefaults:
         tools = discover_mcp_tools(server_url="https://mcp.example.com")
         assert tools[0].name == "café"
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_default_timeout_reaches_requests(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -1046,7 +1046,7 @@ class TestNonMappingServerHeaders:
     """`server_headers` that isn't a mapping — reachable from an unvalidated API field."""
 
     @pytest.mark.parametrize("bad_headers", [["a", "b"], "abc", 7])
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_discover_raises_on_non_mapping_headers(self, mock_post, bad_headers):
         with pytest.raises(McpError):
             discover_mcp_tools(

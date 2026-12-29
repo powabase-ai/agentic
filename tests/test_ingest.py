@@ -2614,11 +2614,19 @@ class TestPptxExtractor:
     @pytest.mark.asyncio
     async def test_pptx_convert_to_pdf_libreoffice_not_found(self):
         """PptxExtractor should raise ExtractionError when LibreOffice is missing."""
+        import io
+        import zipfile
+
         extractor = PptxExtractor()
+        # A real (empty) package: anything that is not a zip is refused
+        # before LibreOffice is called.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
 
         with patch("subprocess.run", side_effect=FileNotFoundError("libreoffice not found")):
             with pytest.raises(ExtractionError, match="LibreOffice is not installed"):
-                extractor._convert_to_pdf(b"fake pptx", source_uri="test://slides.pptx")
+                extractor._convert_to_pdf(buf.getvalue(), source_uri="test://slides.pptx")
 
 
 class TestExtractorRegistryWithBuiltins:

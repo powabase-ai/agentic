@@ -6,6 +6,7 @@ import requests
 
 from agentic.agent.hooks import HookConfig, HookExecution, run_hooks
 from agentic.execution.context import ExecutionContext
+from agentic.outbound import REFUSED_URL_MESSAGE
 
 
 class TestInlineRuleHook:
@@ -86,7 +87,7 @@ class TestInlineRuleHook:
 
 
 class TestHttpHook:
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_hook_allow(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -104,7 +105,7 @@ class TestHttpHook:
         assert result.blocked is False
         mock_post.assert_called_once()
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_hook_deny(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -124,7 +125,7 @@ class TestHttpHook:
         assert result.blocked is True
         assert result.message == "Blocked by webhook"
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_hook_modify_input(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -144,7 +145,7 @@ class TestHttpHook:
         assert result.blocked is False
         assert result.modified_input == {"arg": "modified"}
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_hook_timeout_fails_open(self, mock_post):
         mock_post.side_effect = Exception("Connection timeout")
         hooks = [
@@ -171,7 +172,7 @@ class TestEmptyHooks:
 
 
 class TestHookExecutionRecords:
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_status_succeeded(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200, json=MagicMock(return_value={"action": "allow"})
@@ -196,7 +197,7 @@ class TestHookExecutionRecords:
         assert ex.modified is False
         assert ex.blocked is False
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_status_failed_on_non_200(self, mock_post):
         mock_post.return_value = MagicMock(status_code=500)
         hooks = [
@@ -212,7 +213,7 @@ class TestHookExecutionRecords:
         assert result.blocked is False  # fail-open
         assert result.executions[0].status == "failed"
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_http_status_timed_out(self, mock_post):
         mock_post.side_effect = requests.exceptions.Timeout("slow")
         hooks = [
@@ -228,7 +229,7 @@ class TestHookExecutionRecords:
         assert result.blocked is False  # fail-open
         assert result.executions[0].status == "timed_out"
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_run_block_absent_by_default(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200, json=MagicMock(return_value={"action": "allow"})
@@ -247,7 +248,7 @@ class TestHookExecutionRecords:
         body = mock_post.call_args.kwargs["json"]
         assert "run" not in body
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_run_block_included_when_opted_in(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200, json=MagicMock(return_value={"action": "allow"})
@@ -341,7 +342,7 @@ class TestHookExecutionRobustness:
         assert result.executions[0].status == "failed"
         assert "unknown hook type" in (result.executions[0].message or "").lower()
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_modified_reflects_modified_input(self, mock_post):
         # Imp1: a hook that rewrites tool args (modified_input) is not a no-op.
         mock_post.return_value = MagicMock(
@@ -391,7 +392,7 @@ class TestHookExecutionRobustness:
         result = run_hooks("PreResponse", "", {}, "answer", hooks)
         assert result.executions[0].status == "failed"
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_message_populated_on_non_200(self, mock_post):
         # Imp4: the persisted execution must distinguish failure kinds.
         mock_post.return_value = MagicMock(status_code=503)
@@ -427,26 +428,71 @@ class TestHookExecutionRobustness:
         assert result.executions[0].status == "timed_out"
 
 
-class TestSSRFFailOpen:
-    def test_ssrf_blocked_url_fails_open(self):
-        # #2: an SSRF-blocked URL is a hook that can't be called — treat it like
-        # every other http failure (fail-open + status=failed), not a run-abort.
-        from agentic.agent.url_validation import SSRFError
+class TestRefusedHookUrl:
+    """A refused hook URL (literal loopback: refused by the real check, no DNS
+    needed) fails closed on an event that can block, and open on a
+    notify-only event."""
 
-        with patch("agentic.agent.url_validation.validate_url") as mock_validate:
-            mock_validate.side_effect = SSRFError("blocked internal address")
-            hooks = [
-                HookConfig(
-                    event="OnRunStart",
-                    type="http",
-                    config={"url": "http://localhost:9000/hook"},
-                    id="h1",
-                    position=0,
-                )
-            ]
-            result = run_hooks("OnRunStart", "", {"message": "hi"}, None, hooks)
+    @staticmethod
+    def _hooks(event):
+        return [
+            HookConfig(
+                event=event,
+                type="http",
+                config={"url": "http://127.0.0.1:9000/hook"},
+                id="h1",
+                position=0,
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        "event", ["OnRunStart", "PreToolUse", "OnDelegation", "PreResponse"]
+    )
+    def test_refused_url_on_a_blocking_event_denies(self, event):
+        result = run_hooks(event, "t", {"message": "hi"}, None, self._hooks(event))
+        assert result.blocked is True
+        assert result.message == f"Hook URL blocked: {REFUSED_URL_MESSAGE}"
+        assert result.executions[0].status == "failed"
+        assert result.executions[0].blocked is True
+
+    @pytest.mark.parametrize("event", ["PostToolUse", "OnRunComplete"])
+    def test_refused_url_on_a_notify_only_event_fails_open(self, event):
+        result = run_hooks(event, "t", {}, "out", self._hooks(event))
         assert result.blocked is False
         assert result.executions[0].status == "failed"
+        assert result.executions[0].message.startswith("Hook URL blocked")
+
+    def test_unresolvable_host_denies_too(self, monkeypatch):
+        import socket
+
+        def no_such_host(*_a, **_k):
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+        monkeypatch.setattr(socket, "getaddrinfo", no_such_host)
+        hooks = self._hooks("PreToolUse")
+        hooks[0].config["url"] = "https://typo.example/hook"
+        result = run_hooks("PreToolUse", "t", {}, None, hooks)
+        assert result.blocked is True
+        assert result.message == f"Hook URL blocked: {REFUSED_URL_MESSAGE}"
+
+    def test_other_http_failures_still_fail_open(self, mocker):
+        mocker.patch(
+            "agentic.agent.hooks.safe_request",
+            side_effect=requests.ConnectionError("refused"),
+        )
+        result = run_hooks("PreToolUse", "t", {}, None, self._hooks("PreToolUse"))
+        assert result.blocked is False
+        assert result.executions[0].status == "failed"
+
+    def test_refusal_is_logged_once_with_hook_id_and_event(self, caplog):
+        with caplog.at_level("WARNING", logger="agentic"):
+            run_hooks("PreToolUse", "t", {}, None, self._hooks("PreToolUse"))
+        lines = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+        assert len(lines) == 1
+        assert "'h1'" in lines[0] and "PreToolUse" in lines[0]
+        assert "fail-closed" in lines[0]
+        assert "non-public" in lines[0]
+        assert "/hook" not in lines[0]  # never the path
 
 
 class TestGatingHookFailClosed:
@@ -575,7 +621,7 @@ class TestFalsyModificationsAreApplied:
     ``modified=True``. The audit flag and the apply decision must agree.
     """
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_empty_string_modified_output_is_applied(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -598,7 +644,7 @@ class TestFalsyModificationsAreApplied:
         # The audit record must not claim a modification the executor discarded.
         assert result.executions[0].modified is True
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_empty_dict_modified_input_is_applied(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -620,7 +666,7 @@ class TestFalsyModificationsAreApplied:
         )
         assert result.executions[0].modified is True
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_absent_modification_stays_none(self, mock_post):
         """The other half of the contract: omitted keys must NOT be applied."""
         mock_post.return_value = MagicMock(
@@ -650,7 +696,7 @@ class TestNonModifyingEventAuditHonesty:
     honesty rule already applied to ``blocked`` on non-blocking events.
     """
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     @pytest.mark.parametrize("event", ["OnRunStart", "OnDelegation", "OnRunComplete"])
     def test_modification_on_non_modifying_event_not_claimed(self, mock_post, event):
         mock_post.return_value = MagicMock(
@@ -676,7 +722,7 @@ class TestNonModifyingEventAuditHonesty:
         # The hook still ran and reported its status honestly.
         assert result.executions[0].status == "succeeded"
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_modification_on_modifying_event_still_claimed(self, mock_post):
         """Control: PreResponse DOES apply modifications, so it still reports."""
         mock_post.return_value = MagicMock(
@@ -757,7 +803,7 @@ class TestModifiedIsFieldSpecific:
     dropping every earlier step of a multi-step run.
     """
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_preresponse_ignores_modified_input(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -783,7 +829,7 @@ class TestModifiedIsFieldSpecific:
         assert result.modified_output is None
         assert result.modified_input is None
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_pretooluse_ignores_modified_output(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -804,7 +850,7 @@ class TestModifiedIsFieldSpecific:
         assert result.executions[0].modified is False
         assert result.modified_output is None
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_consumed_field_still_reported(self, mock_post):
         """Control: each event still honors the field it does consume."""
         for event, body, attr in [
@@ -838,7 +884,7 @@ class TestDenyCarriesReplacement:
     PostToolUse PII gate wired as `deny` was a complete no-op reported green.
     """
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_deny_with_replacement_degrades_to_redaction(self, mock_post):
         mock_post.return_value = MagicMock(
             status_code=200,
@@ -867,7 +913,7 @@ class TestDenyCarriesReplacement:
         assert result.blocked is False
         assert result.executions[0].modified is True
 
-    @patch("agentic.agent.hooks.requests.post")
+    @patch("agentic.agent.hooks.safe_request")
     def test_deny_on_blocking_event_does_not_claim_modification(self, mock_post):
         """The block wins at every call site, so the replacement is NOT applied
         — and the audit record must not claim otherwise."""

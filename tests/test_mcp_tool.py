@@ -59,7 +59,7 @@ class TestMcpTool:
         assert schema["function"]["name"] == "mcp__github__list_repos"
         assert "org" in schema["function"]["parameters"]["properties"]
 
-    @patch("agentic.mcp.client.requests.post")
+    @patch("agentic.mcp.client.safe_request")
     def test_execute_calls_mcp_server(self, mock_post):
         mock_post.return_value = MagicMock(
             spec=requests.Response,

@@ -4,6 +4,7 @@ import pytest
 
 from agentic.workflow.blocks.function import (
     _PIP_TO_IMPORT,
+    CODE_BLOCKS_ENABLED_ENV,
     IMPORT_REGISTRY,
     LEGACY_DEFAULT_IMPORTS,
     _load_custom_packages,
@@ -11,6 +12,12 @@ from agentic.workflow.blocks.function import (
     _parse_imports_from_code,
     _parse_package_specs,
 )
+
+
+@pytest.fixture(autouse=True)
+def _code_blocks_enabled(monkeypatch):
+    """These tests run code blocks, which are off unless the operator enables them."""
+    monkeypatch.setenv(CODE_BLOCKS_ENABLED_ENV, "true")
 
 
 class TestLoadImports:

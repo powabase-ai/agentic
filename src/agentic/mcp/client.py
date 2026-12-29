@@ -10,6 +10,7 @@ from typing import Any
 import requests
 
 from agentic.mcp.types import McpToolInfo
+from agentic.outbound import safe_request
 
 logger = logging.getLogger(__name__)
 
@@ -168,11 +169,13 @@ def _post_rpc(
         ) from e
     request = _jsonrpc_request(method, params)
     try:
-        resp = requests.post(
+        resp = safe_request(
+            "POST",
             server_url,
             json=request,
             headers=headers,
             timeout=timeout,
+            log_label="MCP server",
         )
     except Exception as e:
         raise McpError(f"MCP request to {server_url} failed: {e}") from e
