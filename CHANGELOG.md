@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.14.0](https://github.com/powabase-ai/agentic/compare/v0.13.1...v0.14.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* URLs that resolve to internal or non-public addresses are refused (allow them with AGENTIC_OUTBOUND_ALLOW); workflow code blocks fail unless AGENTIC_CODE_BLOCKS_ENABLED=true; a blocking HTTP hook whose URL is refused denies the action; every refusal shows one message. See "Upgrade notes" in the README.
+
+### Features
+
+* check every request to a user-configured URL against the addresses its host resolves to; code blocks off by default ([#75](https://github.com/powabase-ai/agentic/issues/75)) ([01dc1e4](https://github.com/powabase-ai/agentic/commit/01dc1e4a962f6eedb028115fc0299e7ddcc39568))
+
 ## [0.13.1](https://github.com/powabase-ai/agentic/compare/v0.13.0...v0.13.1) (2026-12-22)
 
 
